@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 from xml.sax.saxutils import quoteattr
 
 import httpx
+import pytest
 from mcp import types
 
 # Tests that run on the default settings write whatever files those name. Point the
@@ -116,7 +117,7 @@ def init_seq(session_id="s1"):
 
 
 # ── T1: _extract_sse ─────────────────────────────────────────────────────────
-def t1_extract_sse():
+def test_t1_extract_sse():
     print("T1: _extract_sse")
     sse = 'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\ndata: [DONE]\n\n'
     res = transport._extract_sse(sse)
@@ -131,7 +132,7 @@ def t1_extract_sse():
 
 
 # ── T2: _norm normalizes paths ───────────────────────────────────────────────
-def t2_norm():
+def test_t2_norm():
     print("T2: _norm normalizes paths")
     proj = _fake_path("my_project")
     a = cache._norm(proj)
@@ -146,7 +147,7 @@ def t2_norm():
 
 
 # ── T3: cache save / load ─────────────────────────────────────────────────────
-def t3_cache():
+def test_t3_cache():
     print("T3: cache save/load")
     with tempfile.TemporaryDirectory() as tmp:
         old = settings.cache_path
@@ -218,7 +219,7 @@ def start_child(cache, child, count=1):
 
 
 # ── T46: a route change is merged into the cache file, not written over it ────
-def t46_route_change_is_merged_into_the_file():
+def test_t46_route_change_is_merged_into_the_file():
     print("T46: a route change is merged into the cache file, not written over it")
     norm = cache._norm
     with tempfile.TemporaryDirectory() as tmp:
@@ -239,7 +240,7 @@ def t46_route_change_is_merged_into_the_file():
 
 
 # ── T47: a route another process removed is not brought back ─────────────────
-def t47_removed_route_is_not_resurrected():
+def test_t47_removed_route_is_not_resurrected():
     print("T47: a route another process removed is not brought back")
     norm = cache._norm
     stale, kept = norm(_fake_path("closed_project")), norm(_fake_path("open_project"))
@@ -266,7 +267,7 @@ def t47_removed_route_is_not_resurrected():
 
 
 # ── T48: concurrent router processes do not lose each other's routes ──────────
-def t48_processes_keep_each_others_routes():
+def test_t48_processes_keep_each_others_routes():
     print("T48: concurrent router processes do not lose each other's routes")
     children, per_child = 8, 25
     with tempfile.TemporaryDirectory() as tmp:
@@ -294,7 +295,7 @@ def t48_processes_keep_each_others_routes():
 
 
 # ── T49: the cache file is replaced in one step, keeping its permissions ──────
-def t49_cache_file_is_replaced_in_one_step():
+def test_t49_cache_file_is_replaced_in_one_step():
     print("T49: the cache file is replaced in one step, keeping its permissions")
     with tempfile.TemporaryDirectory() as tmp:
         first = {"/p/old": "http://127.0.0.1:1/stream"}
@@ -321,7 +322,7 @@ def t49_cache_file_is_replaced_in_one_step():
 
 
 # ── T50: a damaged cache file is started afresh ───────────────────────────────
-def t50_damaged_cache_file_is_started_afresh():
+def test_t50_damaged_cache_file_is_started_afresh():
     print("T50: a damaged cache file is started afresh")
     with tempfile.TemporaryDirectory() as tmp:
         for damaged in ("{not json", "[1, 2, 3]"):
@@ -336,7 +337,7 @@ def t50_damaged_cache_file_is_started_afresh():
 
 
 # ── T51: a cache write failure is logged, not raised ──────────────────────────
-def t51_cache_write_failure_is_logged_not_raised():
+def test_t51_cache_write_failure_is_logged_not_raised():
     print("T51: a cache write failure is logged, not raised")
     with tempfile.TemporaryDirectory() as tmp:
         blocker = Path(tmp) / "not-a-directory"
@@ -351,7 +352,7 @@ def t51_cache_write_failure_is_logged_not_raised():
 
 
 # ── T52: the cache lock makes another process wait ────────────────────────────
-async def t52_lock_makes_another_process_wait():
+async def test_t52_lock_makes_another_process_wait():
     print("T52: the cache lock makes another process wait")
     with tempfile.TemporaryDirectory() as tmp:
         with cache_file_at(Path(tmp) / "cache.json"):
@@ -430,7 +431,7 @@ async def t52_lock_makes_another_process_wait():
 
 
 # ── T13: log file parent directory is created ────────────────────────────────
-def t13_log_file_parent_created():
+def test_t13_log_file_parent_created():
     print("T13: log file parent directory is created")
     with tempfile.TemporaryDirectory() as tmp:
         log_file = Path(tmp) / "nested" / "logs" / "router.log"
@@ -517,7 +518,7 @@ def write_config(path, data):
 
 
 # ── T32: no config file is the environment-only behaviour ────────────────────
-def t32_no_config_file_is_environment_only():
+def test_t32_no_config_file_is_environment_only():
     print("T32: no config file -> environment-only defaults")
     defaults = {
         "port_start": 64342,
@@ -562,7 +563,7 @@ def t32_no_config_file_is_environment_only():
 
 
 # ── T33: config file applies, environment variables take priority ────────────
-def t33_config_file_and_env_priority():
+def test_t33_config_file_and_env_priority():
     print("T33: config file applies; environment variables take priority over it")
     with tempfile.TemporaryDirectory() as tmp:
         log_file = Path(tmp) / "logs" / "r.log"
@@ -631,7 +632,7 @@ def t33_config_file_and_env_priority():
 
 
 # ── T34: config file problems are reported, not fatal ────────────────────────
-def t34_config_file_problems_are_reported_not_fatal():
+def test_t34_config_file_problems_are_reported_not_fatal():
     print("T34: config file problems are reported, not fatal")
     with tempfile.TemporaryDirectory() as tmp:
         config = write_config(Path(tmp) / "config.json", {
@@ -684,7 +685,7 @@ def t34_config_file_problems_are_reported_not_fatal():
 
 
 # ── T35: log settings can come from the config file ──────────────────────────
-def t35_log_settings_from_config_file():
+def test_t35_log_settings_from_config_file():
     print("T35: log file and debug level can come from the config file")
     with tempfile.TemporaryDirectory() as tmp:
         log_file = Path(tmp) / "from-config" / "router.log"
@@ -735,7 +736,7 @@ def t35_log_settings_from_config_file():
 
 
 # ── T36: an invalid environment variable still stops startup ─────────────────
-def t36_bad_environment_variable_still_raises():
+def test_t36_bad_environment_variable_still_raises():
     print("T36: an invalid environment variable still stops startup")
     config = _NO_CONFIG
     for name, value in (
@@ -760,7 +761,7 @@ def t36_bad_environment_variable_still_raises():
 
 
 # ── T37: JBMCP_CONFIG selects the config file ────────────────────────────────
-def t37_config_path_from_env():
+def test_t37_config_path_from_env():
     print("T37: JBMCP_CONFIG selects the config file path")
 
     def config_path_in(env):
@@ -784,7 +785,7 @@ def t37_config_path_from_env():
 
 
 # ── T38: main() reads the config before logging starts, then reports problems ─
-def t38_main_reports_config_problems():
+def test_t38_main_reports_config_problems():
     print("T38: main() reads the config before logging starts, then reports problems")
     with tempfile.TemporaryDirectory() as tmp:
         log_file = Path(tmp) / "router.log"
@@ -850,7 +851,7 @@ def settings_with_discovery(root, **env):
 
 
 # ── T39: ports are discovered from the installed IDEs' configuration ─────────
-def t39_discover_ports_from_ide_configs():
+def test_t39_discover_ports_from_ide_configs():
     print("T39: ports are discovered from the installed IDEs' configuration")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -877,7 +878,7 @@ def t39_discover_ports_from_ide_configs():
 
 
 # ── T40: the newest version alone decides whether an IDE is switched off ─────
-def t40_newest_version_decides_switched_off():
+def test_t40_newest_version_decides_switched_off():
     print("T40: the newest version alone decides whether an IDE is switched off")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -905,7 +906,7 @@ def t40_newest_version_decides_switched_off():
 
 
 # ── T41: ports recorded in any version's settings are included ───────────────
-def t41_recorded_ports_are_included():
+def test_t41_recorded_ports_are_included():
     print("T41: ports recorded in any version's settings are included")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -924,7 +925,7 @@ def t41_recorded_ports_are_included():
 
 
 # ── T42: configuration versions are compared as numbers ──────────────────────
-def t42_versions_compare_numerically():
+def test_t42_versions_compare_numerically():
     print("T42: configuration versions are compared as numbers")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -944,7 +945,7 @@ def t42_versions_compare_numerically():
 
 
 # ── T43: auto-discovery is off by default and yields to an explicit range ────
-def t43_candidate_ports_switch_and_priority():
+def test_t43_candidate_ports_switch_and_priority():
     print("T43: auto-discovery is off by default and yields to an explicit port range")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1021,7 +1022,7 @@ def t43_candidate_ports_switch_and_priority():
 
 
 # ── T44: auto-discovery finding nothing is reported clearly ──────────────────
-async def t44_discovery_found_nothing_is_reported():
+async def test_t44_discovery_found_nothing_is_reported():
     print("T44: auto-discovery finding nothing is reported clearly")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)  # no IDE configuration at all
@@ -1051,7 +1052,7 @@ async def t44_discovery_found_nothing_is_reported():
 
 
 # ── T45: the default configuration directory follows the platform ────────────
-def t45_default_config_dir_per_platform():
+def test_t45_default_config_dir_per_platform():
     print("T45: the default configuration directory follows the platform")
     home = Path("/home/tester")
     cases = [
@@ -1080,7 +1081,7 @@ def t45_default_config_dir_per_platform():
 
 
 # ── T4: _post RemoteProtocolError → retry once, succeed ──────────────────────
-async def t4_stale_retry():
+async def test_t4_stale_retry():
     print("T4: _post RemoteProtocolError -> retry once")
     reset()
     url = "http://127.0.0.1:9994/stream"
@@ -1102,7 +1103,7 @@ async def t4_stale_retry():
 
 
 # ── T5: _post 404 → session reinit + retry ───────────────────────────────────
-async def t5_404_retry():
+async def test_t5_404_retry():
     print("T5: _post 404 -> session reinit + retry")
     reset()
     url = "http://127.0.0.1:9993/stream"
@@ -1123,7 +1124,7 @@ async def t5_404_retry():
 
 
 # ── T6: _post no infinite retry on persistent RemoteProtocolError ─────────────
-async def t6_no_infinite_retry():
+async def test_t6_no_infinite_retry():
     print("T6: _post no infinite retry on persistent RemoteProtocolError")
     reset()
     url = "http://127.0.0.1:9992/stream"
@@ -1138,14 +1139,14 @@ async def t6_no_infinite_retry():
 
     try:
         await transport._post(url, "tools/list", {})
-        assert False, "should have raised"
+        pytest.fail("should have raised")
     except ConnectionError as e:
         assert "protocol error" in str(e).lower(), str(e)
         print(f"  {P} second RemoteProtocolError -> ConnectionError (no infinite loop)\n")
 
 
 # ── T7: dead port (ConnectError) is skipped in _project_paths_at ─────────────
-async def t7_dead_port():
+async def test_t7_dead_port():
     print("T7: dead port -> _project_paths_at returns []")
     reset()
     url = "http://127.0.0.1:9991/stream"
@@ -1165,7 +1166,7 @@ async def t7_dead_port():
 
 
 # ── T11: previously-dead port starts up -> re-init succeeds on next call ──────
-async def t11_late_start_ide():
+async def test_t11_late_start_ide():
     print("T11: IDE starts after router -> re-init on next _project_paths_at call")
     reset()
     url = "http://127.0.0.1:9980/stream"
@@ -1212,7 +1213,7 @@ async def t11_late_start_ide():
 
 
 # ── T8: _project_paths_at parses structuredContent.projects ──────────────────
-async def t8_structured_content():
+async def test_t8_structured_content():
     print("T8: _project_paths_at parses structuredContent.projects (isError=true case)")
     reset()
     url = "http://127.0.0.1:9990/stream"
@@ -1235,7 +1236,7 @@ async def t8_structured_content():
 
 
 # ── T19: _project_paths_at parses embedded Currently open projects JSON ──────
-async def t19_embedded_open_projects_text():
+async def test_t19_embedded_open_projects_text():
     print("T19: _project_paths_at parses embedded Currently open projects JSON")
     reset()
     url = "http://127.0.0.1:9979/stream"
@@ -1267,7 +1268,7 @@ async def t19_embedded_open_projects_text():
 
 
 # ── T9: _route cache-hit validation success (no re-discovery) ─────────────────
-async def t9_cache_hit():
+async def test_t9_cache_hit():
     print("T9: _route cache hit -> validation passes -> no re-discovery")
     reset()
     url = "http://127.0.0.1:9989/stream"
@@ -1294,7 +1295,7 @@ async def t9_cache_hit():
 
 
 # ── T10: _route cache stale -> re-discovers correct IDE ──────────────────────
-async def t10_cache_stale():
+async def test_t10_cache_stale():
     print("T10: _route stale cache (wrong port) -> re-discovers correct IDE")
     reset()
     stale_url  = "http://127.0.0.1:9988/stream"  # wrong IDE (doesn't have the project)
@@ -1364,7 +1365,7 @@ async def t10_cache_stale():
 
 
 # ── T12: _route raises RuntimeError when no IDE owns the project ──────────────
-async def t12_route_no_ide_found():
+async def test_t12_route_no_ide_found():
     print("T12: _route raises RuntimeError when no IDE found")
     reset()
     project = _fake_path("orphan_project")
@@ -1384,7 +1385,7 @@ async def t12_route_no_ide_found():
     try:
         try:
             await autoopen._route(project)
-            assert False, "should have raised RuntimeError"
+            pytest.fail("should have raised RuntimeError")
         except RuntimeError as e:
             assert "No JetBrains IDE found" in str(e), str(e)
             print(f"  {P} RuntimeError raised: 'No JetBrains IDE found'\n")
@@ -1437,7 +1438,7 @@ def warnings_logged():
 
 
 # ── T25: _project_matches_at returns a three-state result ─────────────────────
-async def t25_probe_states():
+async def test_t25_probe_states():
     print("T25: _project_matches_at returns a three-state result")
     reset()
     url = "http://127.0.0.1:9956/stream"
@@ -1556,7 +1557,7 @@ async def t25_probe_states():
 
 
 # ── T26: restricted endpoint (401) is logged at DEBUG, not WARNING ────────────
-async def t26_restricted_endpoint_is_quiet():
+async def test_t26_restricted_endpoint_is_quiet():
     print("T26: restricted endpoint (401) is logged at DEBUG, not WARNING")
     reset()
     url = "http://127.0.0.1:9955/stream"
@@ -1574,7 +1575,7 @@ async def t26_restricted_endpoint_is_quiet():
 
 
 # ── T27: cached route survives a short IDE stall (retry within budget) ────────
-async def t27_cached_route_survives_short_stall():
+async def test_t27_cached_route_survives_short_stall():
     print("T27: cached route survives a short IDE stall (retry within budget)")
     reset()
     url = "http://127.0.0.1:9954/stream"
@@ -1615,7 +1616,7 @@ async def t27_cached_route_survives_short_stall():
 
 
 # ── T28: cached route survives an IDE that stays busy past the budget ─────────
-async def t28_cached_route_survives_long_stall():
+async def test_t28_cached_route_survives_long_stall():
     print("T28: cached route survives an IDE that stays busy past the budget")
     reset()
     url = "http://127.0.0.1:9953/stream"
@@ -1728,7 +1729,7 @@ async def t28_cached_route_survives_long_stall():
 
 
 # ── T29: discovery stops at the first match instead of waiting out the budget ─
-async def t29_discovery_stops_at_first_match():
+async def test_t29_discovery_stops_at_first_match():
     print("T29: discovery stops at the first match instead of waiting out the budget")
     reset()
     project = _fake_path("project_a")
@@ -1767,7 +1768,7 @@ async def t29_discovery_stops_at_first_match():
 
 
 # ── T30: discovery with only inconclusive probes raises IdeBusyError ──────────
-async def t30_discovery_inconclusive_raises_busy():
+async def test_t30_discovery_inconclusive_raises_busy():
     print("T30: discovery with only inconclusive probes raises IdeBusyError")
     reset()
     project = _fake_path("project_a")
@@ -1846,7 +1847,7 @@ async def t30_discovery_inconclusive_raises_busy():
 
 
 # ── T31: probes use their own timeout, handshake included ────────────────────
-async def t31_probe_uses_probe_timeout():
+async def test_t31_probe_uses_probe_timeout():
     print("T31: probes use their own timeout, handshake included")
     reset()
     url = "http://127.0.0.1:9948/stream"
@@ -1936,7 +1937,7 @@ async def t31_probe_uses_probe_timeout():
 
 
 # ── T14: timeout schema classification ───────────────────────────────────────
-def t14_timeout_schema_classification():
+def test_t14_timeout_schema_classification():
     print("T14: timeout schema classification")
     safe_schema = {
         "type": "object",
@@ -1955,7 +1956,7 @@ def t14_timeout_schema_classification():
 
 
 # ── T15: tool list records timeout semantics without schema pollution ────────
-async def t15_tool_list_records_timeout_semantics():
+async def test_t15_tool_list_records_timeout_semantics():
     print("T15: tool list records timeout semantics without schema pollution")
     reset()
     old_start = settings.port_start
@@ -2067,7 +2068,7 @@ async def t15_tool_list_records_timeout_semantics():
 
 
 # ── T16: existing tool timeout drives router read timeout ───────────────────
-async def t16_tool_timeout_drives_router_timeout():
+async def test_t16_tool_timeout_drives_router_timeout():
     print("T16: existing tool timeout drives router read timeout")
     reset()
     url = "http://127.0.0.1:9968/stream"
@@ -2103,7 +2104,7 @@ async def t16_tool_timeout_drives_router_timeout():
 
 
 # ── T17: ambiguous timeout keeps default router timeout ──────────────────────
-async def t17_ambiguous_timeout_uses_default():
+async def test_t17_ambiguous_timeout_uses_default():
     print("T17: ambiguous timeout keeps default router timeout")
     reset()
     url = "http://127.0.0.1:9967/stream"
@@ -2137,7 +2138,7 @@ async def t17_ambiguous_timeout_uses_default():
 
 
 # ── T18: zero tool timeout disables router read timeout ──────────────────────
-async def t18_zero_tool_timeout():
+async def test_t18_zero_tool_timeout():
     print("T18: zero tool timeout disables router read timeout")
     reset()
     url = "http://127.0.0.1:9966/stream"
@@ -2198,7 +2199,7 @@ async def routed_call(ide_result, args=None):
 
 
 # ── T20: IDE isError=true reaches the client as isError=true ──────────────────
-async def t20_iserror_passthrough():
+async def test_t20_iserror_passthrough():
     print("T20: IDE isError=true reaches the client as isError=true")
     reset()
     error_text = "Tool `no_such_tool` not found"
@@ -2215,7 +2216,7 @@ async def t20_iserror_passthrough():
 
 
 # ── T21: structuredContent passed through unchanged ───────────────────────────
-async def t21_structured_content_passthrough():
+async def test_t21_structured_content_passthrough():
     print("T21: structuredContent passed through unchanged")
     reset()
     structured = {"projects": [{"path": _fake_path("project_a")}]}
@@ -2229,7 +2230,7 @@ async def t21_structured_content_passthrough():
 
 
 # ── T22: resource content blocks become EmbeddedResource ─────────────────────
-async def t22_embedded_resource_block():
+async def test_t22_embedded_resource_block():
     print("T22: resource content blocks become EmbeddedResource")
     reset()
     blob = {"uri": "file:///path/to/report.txt", "mimeType": "text/plain", "text": "hello"}
@@ -2248,7 +2249,7 @@ async def t22_embedded_resource_block():
 
 
 # ── T23: unrecognised content blocks keep the raw-JSON fallback ──────────────
-async def t23_unknown_block_falls_back_to_json():
+async def test_t23_unknown_block_falls_back_to_json():
     print("T23: unrecognised content blocks keep the raw-JSON fallback")
     reset()
     ide_result = {"content": [{"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]}
@@ -2259,7 +2260,7 @@ async def t23_unknown_block_falls_back_to_json():
 
 
 # ── T24: SDK-wrapped handler delivers isError and structuredContent ───────────
-async def t24_sdk_handler_reports_iserror():
+async def test_t24_sdk_handler_reports_iserror():
     print("T24: SDK-wrapped handler delivers isError and structuredContent")
     reset()
     old_start = settings.port_start
@@ -2373,7 +2374,7 @@ def stub_ide(tools):
 
 
 # ── T53: denyTools is read from the config file or the environment ───────────
-def t53_deny_tools_setting():
+def test_t53_deny_tools_setting():
     print("T53: denyTools is read from the config file or JBMCP_DENY_TOOLS")
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
@@ -2410,7 +2411,7 @@ def t53_deny_tools_setting():
 
 
 # ── T54: denied tools are left out of the tool list ──────────────────────────
-async def t54_denied_tools_are_left_out_of_the_list():
+async def test_t54_denied_tools_are_left_out_of_the_list():
     print("T54: denied tools are left out of the tool list")
     with tempfile.TemporaryDirectory() as tmp:
         config = deny_config(tmp, "execute_tool")
@@ -2428,7 +2429,7 @@ async def t54_denied_tools_are_left_out_of_the_list():
 
 
 # ── T55: a call to a denied tool is refused before any routing ───────────────
-async def t55_denied_tool_call_is_refused_without_routing():
+async def test_t55_denied_tool_call_is_refused_without_routing():
     print("T55: a call to a denied tool is refused before any routing")
     with tempfile.TemporaryDirectory() as tmp:
         config = deny_config(tmp, "execute_tool")
@@ -2447,7 +2448,7 @@ async def t55_denied_tool_call_is_refused_without_routing():
 
 
 # ── T56: routing still works when the probing tool itself is denied ───────────
-async def t56_probes_survive_denying_the_probe_tool():
+async def test_t56_probes_survive_denying_the_probe_tool():
     print("T56: routing still works when the probing tool itself is denied")
     with tempfile.TemporaryDirectory() as tmp:
         config = deny_config(tmp, "get_repositories")
@@ -2470,7 +2471,7 @@ async def t56_probes_survive_denying_the_probe_tool():
 
 
 # ── T57: through the SDK, a denied tool is neither listed nor callable ────────
-async def t57_sdk_handler_refuses_denied_tool():
+async def test_t57_sdk_handler_refuses_denied_tool():
     print("T57: through the SDK, a denied tool is neither listed nor callable")
     with tempfile.TemporaryDirectory() as tmp:
         config = deny_config(tmp, "execute_tool")
@@ -2681,7 +2682,7 @@ def service_project(tmp):
 
 
 # ── T58: autoOpen settings are validated, and the environment still wins ──────
-def t58_open_settings():
+def test_t58_open_settings():
     print("T58: autoOpen settings are validated, and the environment still wins over the file")
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
@@ -2768,7 +2769,7 @@ def t58_open_settings():
 
 
 # ── T59: recent projects are read from the IDEs' configuration ───────────────
-def t59_recent_projects_are_read_from_the_ide_configs():
+def test_t59_recent_projects_are_read_from_the_ide_configs():
     print("T59: recent projects are read from the IDEs' configuration")
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
@@ -2828,7 +2829,7 @@ def t59_recent_projects_are_read_from_the_ide_configs():
 
 
 # ── T60: a path inside a project is taken to the project ─────────────────────
-def t60_project_root_is_found_for_a_path_inside_it():
+def test_t60_project_root_is_found_for_a_path_inside_it():
     print("T60: a path inside a project is taken to the project, by its deepest recorded root")
     with tempfile.TemporaryDirectory() as tmp:
         projects = Path(tmp).resolve() / "projects"
@@ -2862,7 +2863,7 @@ def t60_project_root_is_found_for_a_path_inside_it():
 
 
 # ── T61: the IDE to open a project with is chosen ────────────────────────────
-async def t61_ide_to_open_with_is_chosen():
+async def test_t61_ide_to_open_with_is_chosen():
     print("T61: the IDE to open a project with: configured, else running, else most recently used")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "config"
@@ -2907,7 +2908,7 @@ async def t61_ide_to_open_with_is_chosen():
 
 
 # ── T62: a closed project is opened by starting the IDE that opened it before ─
-async def t62_closed_project_is_opened_by_starting_its_ide():
+async def test_t62_closed_project_is_opened_by_starting_its_ide():
     print("T62: a project an IDE opened before is opened again by starting that IDE")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -2965,7 +2966,7 @@ async def t62_closed_project_is_opened_by_starting_its_ide():
 
 
 # ── T63: the wait is not ended by a still-loading IDE ────────────────────────
-async def t63_opening_waits_out_a_still_loading_ide():
+async def test_t63_opening_waits_out_a_still_loading_ide():
     print("T63: the wait for a started IDE is not ended by its timeouts or its rejections")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -2986,7 +2987,7 @@ async def t63_opening_waits_out_a_still_loading_ide():
 
 
 # ── T64: a started IDE that lands on another port is still found ─────────────
-async def t64_opening_follows_the_ide_to_a_moved_port():
+async def test_t64_opening_follows_the_ide_to_a_moved_port():
     print("T64: a started IDE that lands on another port is still found")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -3009,7 +3010,7 @@ async def t64_opening_follows_the_ide_to_a_moved_port():
 
 
 # ── T65: an IDE that does not open the project is reported, and started once ─
-async def t65_opening_that_does_not_happen_is_reported_once():
+async def test_t65_opening_that_does_not_happen_is_reported_once():
     print("T65: an IDE that does not open the project is reported, and started only once")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -3045,7 +3046,7 @@ async def t65_opening_that_does_not_happen_is_reported_once():
 
 
 # ── T66: with autoOpen off nothing is started, and the error names the IDE ────
-async def t66_closed_project_is_not_opened_unless_asked():
+async def test_t66_closed_project_is_not_opened_unless_asked():
     print("T66: with autoOpen off nothing is started, and the error says which IDE opened it")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -3183,7 +3184,7 @@ async def t66_closed_project_is_not_opened_unless_asked():
 
 
 # ── T67: a project no IDE has opened is not opened ───────────────────────────
-async def t67_project_no_ide_knows_is_not_opened():
+async def test_t67_project_no_ide_knows_is_not_opened():
     print("T67: a project no IDE has opened gets the plain error, and nothing is started")
     with tempfile.TemporaryDirectory() as tmp:
         fresh = service_project(tmp).parent / "fresh"
@@ -3212,7 +3213,7 @@ async def t67_project_no_ide_knows_is_not_opened():
 
 
 # ── T68: when the IDE is not started, the error says why ─────────────────────
-async def t68_why_nothing_was_started_is_spelled_out():
+async def test_t68_why_nothing_was_started_is_spelled_out():
     print("T68: when the IDE is not started, the error says why")
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
@@ -3266,7 +3267,7 @@ async def t68_why_nothing_was_started_is_spelled_out():
 
 
 # ── T69: with no IDE running, the last tool list stands in ───────────────────
-async def t69_tool_list_survives_no_ide_running():
+async def test_t69_tool_list_survives_no_ide_running():
     print("T69: with no IDE running, the last tool list stands in")
     with tempfile.TemporaryDirectory() as tmp:
         tools_file = Path(tmp) / "tools.json"
@@ -3411,7 +3412,7 @@ def in_request(session):
         yield
 
 
-async def t70_client_is_told_when_the_tool_list_changes():
+async def test_t70_client_is_told_when_the_tool_list_changes():
     print("T70: the client is told to fetch the tools again when a started IDE changes the list")
     assert cli._initialization_options().capabilities.tools.listChanged is True, (
         "the client must be told it may get such notices"
@@ -3458,7 +3459,7 @@ async def t70_client_is_told_when_the_tool_list_changes():
 
 
 # ── T71: the IDE is started by its command, with the project as one argument ─
-async def t71_ide_is_started_by_its_command():
+async def test_t71_ide_is_started_by_its_command():
     print("T71: the IDE is started by its configured command, with the project as one argument")
     with tempfile.TemporaryDirectory() as tmp:
         svc = Path(tmp).resolve() / "svc"
@@ -3516,7 +3517,7 @@ async def t71_ide_is_started_by_its_command():
 
 
 # ── T72: an IDE that gives no list does not cost the tools of its own ─────────
-async def t72_silent_ide_keeps_its_tools():
+async def test_t72_silent_ide_keeps_its_tools():
     print("T72: a list taken without one IDE is not written over the tools that IDE holds")
     with tempfile.TemporaryDirectory() as tmp:
         tools_file = Path(tmp) / "tools.json"
@@ -3674,7 +3675,7 @@ async def t72_silent_ide_keeps_its_tools():
 
 
 # ── T73: with no list to offer and Auto-Open on, open_project stands in ────────
-async def t73_open_project_stands_in():
+async def test_t73_open_project_stands_in():
     print("T73: with no list to offer and Auto-Open on, open_project is the one tool")
 
     def names(tools):
@@ -3897,84 +3898,3 @@ async def t73_open_project_stands_in():
             assert await listing() == ["open_project"]
             assert not (Path(tmp) / "tools.json").exists()
             print(f"  {P} an IDE that started but gives no list yet: the stand-in stays\n")
-
-# ── Main ─────────────────────────────────────────────────────────────────────
-async def run():
-    t1_extract_sse()
-    t2_norm()
-    t3_cache()
-    t46_route_change_is_merged_into_the_file()
-    t47_removed_route_is_not_resurrected()
-    t48_processes_keep_each_others_routes()
-    t49_cache_file_is_replaced_in_one_step()
-    t50_damaged_cache_file_is_started_afresh()
-    t51_cache_write_failure_is_logged_not_raised()
-    await t52_lock_makes_another_process_wait()
-    t13_log_file_parent_created()
-    t32_no_config_file_is_environment_only()
-    t33_config_file_and_env_priority()
-    t34_config_file_problems_are_reported_not_fatal()
-    t35_log_settings_from_config_file()
-    t36_bad_environment_variable_still_raises()
-    t37_config_path_from_env()
-    t38_main_reports_config_problems()
-    t39_discover_ports_from_ide_configs()
-    t40_newest_version_decides_switched_off()
-    t41_recorded_ports_are_included()
-    t42_versions_compare_numerically()
-    t43_candidate_ports_switch_and_priority()
-    await t44_discovery_found_nothing_is_reported()
-    t45_default_config_dir_per_platform()
-    await t4_stale_retry()
-    await t5_404_retry()
-    await t6_no_infinite_retry()
-    await t7_dead_port()
-    await t8_structured_content()
-    await t19_embedded_open_projects_text()
-    await t9_cache_hit()
-    await t10_cache_stale()
-    await t11_late_start_ide()
-    await t12_route_no_ide_found()
-    await t25_probe_states()
-    await t26_restricted_endpoint_is_quiet()
-    await t27_cached_route_survives_short_stall()
-    await t28_cached_route_survives_long_stall()
-    await t29_discovery_stops_at_first_match()
-    await t30_discovery_inconclusive_raises_busy()
-    await t31_probe_uses_probe_timeout()
-    t14_timeout_schema_classification()
-    await t15_tool_list_records_timeout_semantics()
-    await t16_tool_timeout_drives_router_timeout()
-    await t17_ambiguous_timeout_uses_default()
-    await t18_zero_tool_timeout()
-    await t20_iserror_passthrough()
-    await t21_structured_content_passthrough()
-    await t22_embedded_resource_block()
-    await t23_unknown_block_falls_back_to_json()
-    await t24_sdk_handler_reports_iserror()
-    t53_deny_tools_setting()
-    await t54_denied_tools_are_left_out_of_the_list()
-    await t55_denied_tool_call_is_refused_without_routing()
-    await t56_probes_survive_denying_the_probe_tool()
-    await t57_sdk_handler_refuses_denied_tool()
-    t58_open_settings()
-    t59_recent_projects_are_read_from_the_ide_configs()
-    t60_project_root_is_found_for_a_path_inside_it()
-    await t61_ide_to_open_with_is_chosen()
-    await t62_closed_project_is_opened_by_starting_its_ide()
-    await t63_opening_waits_out_a_still_loading_ide()
-    await t64_opening_follows_the_ide_to_a_moved_port()
-    await t65_opening_that_does_not_happen_is_reported_once()
-    await t66_closed_project_is_not_opened_unless_asked()
-    await t67_project_no_ide_knows_is_not_opened()
-    await t68_why_nothing_was_started_is_spelled_out()
-    await t69_tool_list_survives_no_ide_running()
-    await t70_client_is_told_when_the_tool_list_changes()
-    await t71_ide_is_started_by_its_command()
-    await t72_silent_ide_keeps_its_tools()
-    await t73_open_project_stands_in()
-    print("=" * 55)
-    print("All 73 tests PASSED \u2705")
-
-if __name__ == "__main__":
-    asyncio.run(run())
