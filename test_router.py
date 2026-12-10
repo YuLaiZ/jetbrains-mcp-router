@@ -145,8 +145,8 @@ def t2_norm():
 def t3_cache():
     print("T3: cache save/load")
     with tempfile.TemporaryDirectory() as tmp:
-        old = router._CACHE_PATH
-        router._CACHE_PATH = Path(tmp) / "cache.json"
+        old = router.settings.cache_path
+        router.settings.cache_path = Path(tmp) / "cache.json"
         try:
             reset()
             key = router._norm(_fake_path("test_proj"))
@@ -157,7 +157,7 @@ def t3_cache():
             assert router._route_cache.get(key) == "http://127.0.0.1:64342/stream"
             print(f"  {P} saved and reloaded correctly\n")
         finally:
-            router._CACHE_PATH = old
+            router.settings.cache_path = old
             reset()
 
 
@@ -170,16 +170,16 @@ def read_cache(path):
 @contextmanager
 def cache_file_at(path, routes=None):
     """Point the router's cache file at ``path``, holding ``routes`` if given."""
-    old = router._CACHE_PATH
-    router._CACHE_PATH = Path(path)
+    old = router.settings.cache_path
+    router.settings.cache_path = Path(path)
     reset()
     if routes is not None:
-        router._CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        router._CACHE_PATH.write_text(json.dumps(routes), encoding="utf-8")
+        router.settings.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        router.settings.cache_path.write_text(json.dumps(routes), encoding="utf-8")
     try:
-        yield router._CACHE_PATH
+        yield router.settings.cache_path
     finally:
-        router._CACHE_PATH = old
+        router.settings.cache_path = old
         reset()
 
 
@@ -188,7 +188,7 @@ _CHILD_SCRIPT = """
 import pathlib, sys
 sys.path.insert(0, {dir!r})
 import router
-router._CACHE_PATH = pathlib.Path({cache!r})
+router.settings.cache_path = pathlib.Path({cache!r})
 print("ready", flush=True)
 for i in range({count}):
     router._store_route(
@@ -225,12 +225,12 @@ def t46_route_change_is_merged_into_the_file():
             # This process only knows about the route it is storing now.
             mine = "http://127.0.0.1:3/stream"
             router._store_route(norm(_fake_path("mine")), mine)
-            stored = read_cache(router._CACHE_PATH)
+            stored = read_cache(router.settings.cache_path)
             assert stored == theirs | {norm(_fake_path("mine")): mine}, stored
             print(f"  {P} the two routes another process stored are still there")
 
             router._store_route(norm(_fake_path("theirs_a")), None)
-            stored = read_cache(router._CACHE_PATH)
+            stored = read_cache(router.settings.cache_path)
             assert set(stored) == {norm(_fake_path("theirs_b")), norm(_fake_path("mine"))}, stored
             print(f"  {P} forgetting one route removes that route alone\n")
 
@@ -247,18 +247,18 @@ def t47_removed_route_is_not_resurrected():
             router._load_cache()
             assert stale in router._route_cache
             # ... then another process, which found the project closed, forgot the route.
-            router._CACHE_PATH.write_text(json.dumps({kept: routes[kept]}), encoding="utf-8")
+            router.settings.cache_path.write_text(json.dumps({kept: routes[kept]}), encoding="utf-8")
 
             # Storing a new route must not write this process's outdated copy back.
             router._store_route(norm(_fake_path("new_project")), "http://127.0.0.1:3/stream")
-            stored = read_cache(router._CACHE_PATH)
+            stored = read_cache(router.settings.cache_path)
             assert stale not in stored, f"the removed route came back: {stored}"
             assert set(stored) == {kept, norm(_fake_path("new_project"))}, stored
             print(f"  {P} stale route stays removed after another route is stored")
 
             # For contrast: writing the whole in-memory copy does bring it back.
             router._save_cache()
-            assert stale in read_cache(router._CACHE_PATH), "the contrast needs this"
+            assert stale in read_cache(router.settings.cache_path), "the contrast needs this"
             print(f"  {P} contrast: _save_cache() with the outdated in-memory copy does bring it back\n")
 
 
@@ -323,11 +323,11 @@ def t50_damaged_cache_file_is_started_afresh():
     with tempfile.TemporaryDirectory() as tmp:
         for damaged in ("{not json", "[1, 2, 3]"):
             with cache_file_at(Path(tmp) / "cache.json"):
-                router._CACHE_PATH.write_text(damaged, encoding="utf-8")
+                router.settings.cache_path.write_text(damaged, encoding="utf-8")
                 router._load_cache()
                 assert router._route_cache == {}, router._route_cache
                 router._store_route("/p/one", "http://127.0.0.1:1/stream")
-                assert read_cache(router._CACHE_PATH) == {"/p/one": "http://127.0.0.1:1/stream"}
+                assert read_cache(router.settings.cache_path) == {"/p/one": "http://127.0.0.1:1/stream"}
                 print(f"  {P} {damaged!r}: read as empty, then replaced with valid JSON")
         print()
 
@@ -352,21 +352,21 @@ async def t52_lock_makes_another_process_wait():
     print("T52: the cache lock makes another process wait")
     with tempfile.TemporaryDirectory() as tmp:
         with cache_file_at(Path(tmp) / "cache.json"):
-            child = start_child(router._CACHE_PATH, child=7)
+            child = start_child(router.settings.cache_path, child=7)
             try:
                 # Hold the lock ourselves while the other router asks for it.
                 with router._exclusive_lock(router._lock_path()):
                     assert child.stdout.readline().strip() == "ready", "child did not start"
                     time.sleep(0.5)
                     assert child.poll() is None, "the child wrote without waiting for the lock"
-                    assert not router._CACHE_PATH.exists(), "the cache was written under the lock"
+                    assert not router.settings.cache_path.exists(), "the cache was written under the lock"
                 out, err = child.communicate(timeout=120)
             finally:
                 if child.poll() is None:
                     child.kill()
             assert child.returncode == 0, err[-500:]
             assert out.split()[-1] == "done", out
-            assert read_cache(router._CACHE_PATH) == {"/child-7/project-0": "http://127.0.0.1:7/stream"}
+            assert read_cache(router.settings.cache_path) == {"/child-7/project-0": "http://127.0.0.1:7/stream"}
             print(f"  {P} the other router waited, then stored its route once the lock was released")
 
     # The wait for the lock happens away from the event loop, so the router keeps
@@ -379,10 +379,10 @@ async def t52_lock_makes_another_process_wait():
             time.sleep(0.5)
 
     url = "http://127.0.0.1:9948/stream"
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9948
-    router._PORT_COUNT = 1
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9948
+    router.settings.port_count = 1
     router._session_ids[url] = "s1"
 
     async def match(target_url, **kw):
@@ -411,12 +411,12 @@ async def t52_lock_makes_another_process_wait():
                 started = time.monotonic()
                 assert await router._route(_fake_path("project_a")) == url
                 waited = time.monotonic() - started
-                stored = read_cache(router._CACHE_PATH)
+                stored = read_cache(router.settings.cache_path)
             finally:
                 beat.cancel()
                 holder.join(timeout=10)
-                router._PORT_START = old_start
-                router._PORT_COUNT = old_count
+                router.settings.port_start = old_start
+                router.settings.port_count = old_count
     assert waited > 0.3, f"storing the route should have waited for the lock, took {waited:.2f}s"
     assert stored == {router._norm(_fake_path("project_a")): url}, stored
     assert len(gaps) > 20, f"the heartbeat barely ran: {len(gaps)} beats in {waited:.2f}s"
@@ -517,44 +517,44 @@ def write_config(path, data):
 def t32_no_config_file_is_environment_only():
     print("T32: no config file -> environment-only defaults")
     defaults = {
-        "_PORT_START": 64342,
-        "_PORT_COUNT": 10,
-        "_HOST": "127.0.0.1",
-        "_CACHE_PATH": Path.home() / ".jetbrains-mcp-router" / "cache.json",
-        "_DEFAULT_PROJECT": "",
-        "_CONNECT_TIMEOUT_SECONDS": 1.5,
-        "_READ_TIMEOUT_SECONDS": 60.0,
-        "_WRITE_TIMEOUT_SECONDS": 10.0,
-        "_POOL_TIMEOUT_SECONDS": 5.0,
-        "_TIMEOUT_GRACE_SECONDS": 5.0,
-        "_PROBE_TIMEOUT_SECONDS": 10.0,
-        "_PROBE_BUDGET_SECONDS": 60.0,
-        "_DEBUG": False,
-        "_AUTO_DISCOVER_PORTS": False,
-        "_JETBRAINS_CONFIG_DIR": "",
-        "_PORT_RANGE_EXPLICIT": False,
-        "_DENY_TOOLS": frozenset(),
-        "_AUTO_OPEN": False,
-        "_OPEN_COMMANDS": {},
-        "_IDE_FOR_PROJECT": {},
-        "_OPEN_TIMEOUT_SECONDS": 150.0,
-        "_OPEN_SETTLE_SECONDS": 5.0,
-        "_TOOLS_CACHE_PATH": Path.home() / ".jetbrains-mcp-router" / "tools.json",
+        "port_start": 64342,
+        "port_count": 10,
+        "host": "127.0.0.1",
+        "cache_path": Path.home() / ".jetbrains-mcp-router" / "cache.json",
+        "default_project": "",
+        "connect_timeout_seconds": 1.5,
+        "read_timeout_seconds": 60.0,
+        "write_timeout_seconds": 10.0,
+        "pool_timeout_seconds": 5.0,
+        "timeout_grace_seconds": 5.0,
+        "probe_timeout_seconds": 10.0,
+        "probe_budget_seconds": 60.0,
+        "debug": False,
+        "auto_discover_ports": False,
+        "jetbrains_config_dir": "",
+        "port_range_explicit": False,
+        "deny_tools": frozenset(),
+        "auto_open": False,
+        "open_commands": {},
+        "ide_for_project": {},
+        "open_timeout_seconds": 150.0,
+        "open_settle_seconds": 5.0,
+        "tools_cache_path": Path.home() / ".jetbrains-mcp-router" / "tools.json",
     }
     with settings_from(_NO_CONFIG, **NO_ENV) as problems:
         assert problems == [], problems
         for attr, expected in defaults.items():
-            actual = getattr(router, attr)
+            actual = getattr(router.settings, attr)
             assert actual == expected and type(actual) is type(expected), (
                 f"{attr}: expected {expected!r}, got {actual!r}"
             )
-        assert router._LOG_FILE == str(Path.home() / ".jetbrains-mcp-router" / "router.log")
+        assert router.settings.log_file == str(Path.home() / ".jetbrains-mcp-router" / "router.log")
         print(f"  {P} {len(defaults)} settings and the log file at their built-in defaults")
 
     env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "none"}
     with settings_from(_NO_CONFIG, **(NO_ENV | env)):
-        assert router._PORT_START == 70000, "environment variables must still apply"
-        assert router._READ_TIMEOUT_SECONDS is None
+        assert router.settings.port_start == 70000, "environment variables must still apply"
+        assert router.settings.read_timeout_seconds is None
         print(f"  {P} environment variables still apply\n")
 
 
@@ -591,38 +591,38 @@ def t33_config_file_and_env_priority():
         config = write_config(Path(tmp) / "config.json", settings)
         with settings_from(config, **NO_ENV) as problems:
             assert problems == [], problems
-            assert router._PORT_START == 64000, router._PORT_START
-            assert router._PORT_COUNT == 2, router._PORT_COUNT
-            assert router._PORT_RANGE_EXPLICIT is True, "portStart/portCount are configured"
-            assert router._HOST == "localhost", router._HOST
-            assert router._CACHE_PATH == Path(tmp) / "routes.json", router._CACHE_PATH
-            assert router._DEFAULT_PROJECT == _fake_path("from_config")
-            assert router._CONNECT_TIMEOUT_SECONDS == 2.5
-            assert router._READ_TIMEOUT_SECONDS is None
-            assert router._WRITE_TIMEOUT_SECONDS == 3.0
-            assert router._POOL_TIMEOUT_SECONDS == 4.5
-            assert router._TIMEOUT_GRACE_SECONDS == 0.0
-            assert router._PROBE_TIMEOUT_SECONDS == 25.0, router._PROBE_TIMEOUT_SECONDS
-            assert router._PROBE_BUDGET_SECONDS == 5.0, router._PROBE_BUDGET_SECONDS
-            assert router._LOG_FILE == str(log_file)
-            assert router._DEBUG is True
-            assert router._AUTO_DISCOVER_PORTS is True
-            assert router._JETBRAINS_CONFIG_DIR == _fake_path("jetbrains-config")
-            assert router._DENY_TOOLS == frozenset({"execute_tool", "run_configuration"})
-            assert router._AUTO_OPEN is True
-            assert router._OPEN_COMMANDS == {"GoLand": ("open", "/path/to/GoLand.app", "--args")}
-            assert router._IDE_FOR_PROJECT == {_fake_path("svc"): "GoLand"}
-            assert router._OPEN_TIMEOUT_SECONDS == 30.0
-            assert router._OPEN_SETTLE_SECONDS is None
-            assert router._TOOLS_CACHE_PATH == Path(tmp) / "tools.json"
+            assert router.settings.port_start == 64000, router.settings.port_start
+            assert router.settings.port_count == 2, router.settings.port_count
+            assert router.settings.port_range_explicit is True, "portStart/portCount are configured"
+            assert router.settings.host == "localhost", router.settings.host
+            assert router.settings.cache_path == Path(tmp) / "routes.json", router.settings.cache_path
+            assert router.settings.default_project == _fake_path("from_config")
+            assert router.settings.connect_timeout_seconds == 2.5
+            assert router.settings.read_timeout_seconds is None
+            assert router.settings.write_timeout_seconds == 3.0
+            assert router.settings.pool_timeout_seconds == 4.5
+            assert router.settings.timeout_grace_seconds == 0.0
+            assert router.settings.probe_timeout_seconds == 25.0, router.settings.probe_timeout_seconds
+            assert router.settings.probe_budget_seconds == 5.0, router.settings.probe_budget_seconds
+            assert router.settings.log_file == str(log_file)
+            assert router.settings.debug is True
+            assert router.settings.auto_discover_ports is True
+            assert router.settings.jetbrains_config_dir == _fake_path("jetbrains-config")
+            assert router.settings.deny_tools == frozenset({"execute_tool", "run_configuration"})
+            assert router.settings.auto_open is True
+            assert router.settings.open_commands == {"GoLand": ("open", "/path/to/GoLand.app", "--args")}
+            assert router.settings.ide_for_project == {_fake_path("svc"): "GoLand"}
+            assert router.settings.open_timeout_seconds == 30.0
+            assert router.settings.open_settle_seconds is None
+            assert router.settings.tools_cache_path == Path(tmp) / "tools.json"
             print(f"  {P} all {len(settings)} config keys applied")
 
         env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "30"}
         with settings_from(config, **(NO_ENV | env)):
-            assert router._PORT_START == 70000, "environment must override the file"
-            assert router._READ_TIMEOUT_SECONDS == 30.0, "environment must override the file"
-            assert router._PORT_COUNT == 2, "untouched keys still come from the file"
-            assert router._HOST == "localhost"
+            assert router.settings.port_start == 70000, "environment must override the file"
+            assert router.settings.read_timeout_seconds == 30.0, "environment must override the file"
+            assert router.settings.port_count == 2, "untouched keys still come from the file"
+            assert router.settings.host == "localhost"
             print(f"  {P} JBMCP_PORT_START / JBMCP_READ_TIMEOUT win over the file")
             print(f"  {P} keys the environment leaves alone still come from the file\n")
 
@@ -644,13 +644,13 @@ def t34_config_file_problems_are_reported_not_fatal():
         })
         with settings_from(config, **NO_ENV) as problems:
             text = "\n".join(problems)
-            assert router._PORT_START == 64342, "an invalid value falls back to the default"
-            assert router._PORT_COUNT == 10, router._PORT_COUNT
-            assert router._READ_TIMEOUT_SECONDS == 60.0, router._READ_TIMEOUT_SECONDS
-            assert router._WRITE_TIMEOUT_SECONDS == 10.0, router._WRITE_TIMEOUT_SECONDS
-            assert router._HOST == "127.0.0.1" and router._DEBUG is False
-            assert router._CONNECT_TIMEOUT_SECONDS == 1.5
-            assert router._POOL_TIMEOUT_SECONDS == 4.0, "valid keys still apply"
+            assert router.settings.port_start == 64342, "an invalid value falls back to the default"
+            assert router.settings.port_count == 10, router.settings.port_count
+            assert router.settings.read_timeout_seconds == 60.0, router.settings.read_timeout_seconds
+            assert router.settings.write_timeout_seconds == 10.0, router.settings.write_timeout_seconds
+            assert router.settings.host == "127.0.0.1" and router.settings.debug is False
+            assert router.settings.connect_timeout_seconds == 1.5
+            assert router.settings.pool_timeout_seconds == 4.0, "valid keys still apply"
             for key in ("portStart", "portCount", "readTimeout", "writeTimeout", "host",
                         "debug", "connectTimeout", "ports"):
                 assert f"'{key}'" in text, f"no problem reported for {key}:\n{text}"
@@ -660,13 +660,13 @@ def t34_config_file_problems_are_reported_not_fatal():
         write_config(config, {"portCount": 0})  # nothing would ever be probed
         with settings_from(config, **NO_ENV) as problems:
             assert len(problems) == 1 and "at least 1" in problems[0], problems
-            assert router._PORT_COUNT == 10, router._PORT_COUNT
+            assert router.settings.port_count == 10, router.settings.port_count
             print(f"  {P} portCount below 1 is a problem, not an empty port range")
 
         config.write_text("{not json", encoding="utf-8")
         with settings_from(config, **NO_ENV) as problems:
             assert len(problems) == 1 and "not valid JSON" in problems[0], problems
-            assert router._PORT_START == 64342 and router._POOL_TIMEOUT_SECONDS == 5.0
+            assert router.settings.port_start == 64342 and router.settings.pool_timeout_seconds == 5.0
             print(f"  {P} malformed JSON: file ignored, one problem reported")
 
         write_config(config, [1, 2, 3])
@@ -703,7 +703,7 @@ def t35_log_settings_from_config_file():
         cache = Path(tmp) / "elsewhere" / "routes.json"
         write_config(config, {"cachePath": str(cache)})
         with settings_from(config, **NO_ENV):
-            assert router._LOG_FILE == str(cache.parent / "router.log"), router._LOG_FILE
+            assert router.settings.log_file == str(cache.parent / "router.log"), router.settings.log_file
             print(f"  {P} default log file sits next to a relocated cache file")
 
         # The environment still has the last word, in both directions.
@@ -793,7 +793,7 @@ def t38_main_reports_config_problems():
 
         def fake_basic_config(**kwargs):
             # By the time logging is set up, the file must already have been read.
-            seen["log_file"] = router._LOG_FILE
+            seen["log_file"] = router.settings.log_file
             seen["handlers"] = [type(h).__name__ for h in kwargs["handlers"]]
             for handler in kwargs["handlers"]:
                 handler.close()
@@ -1317,11 +1317,11 @@ async def t10_cache_stale():
         ],
     }
 
-    # _discover_ide probes _PORT_COUNT ports; we override them to use only 2 ports for speed
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9987
-    router._PORT_COUNT = 2
+    # _discover_ide probes settings.port_count ports; we override them to use only 2 ports for speed
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9987
+    router.settings.port_count = 2
 
     # Port 9987: correct IDE accepts the projectPath; port 9988 rejects it.
     call_counts = {"9987": 0, "9988": 0}
@@ -1355,8 +1355,8 @@ async def t10_cache_stale():
         assert norm not in router._route_cache or router._route_cache[norm] == correct_url
         print(f"  {P} stale cache detected, re-discovered correct IDE at {correct_url}\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
 
 
@@ -1366,10 +1366,10 @@ async def t12_route_no_ide_found():
     reset()
     project = _fake_path("orphan_project")
 
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9970
-    router._PORT_COUNT = 2
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9970
+    router.settings.port_count = 2
 
     async def all_dead(target_url, **kw):
         raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
@@ -1386,8 +1386,8 @@ async def t12_route_no_ide_found():
             assert "No JetBrains IDE found" in str(e), str(e)
             print(f"  {P} RuntimeError raised: 'No JetBrains IDE found'\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
 
 
@@ -1395,19 +1395,19 @@ async def t12_route_no_ide_found():
 @contextmanager
 def probe_timing(budget, timeout, retry=0.01):
     saved = (
-        router._PROBE_BUDGET_SECONDS,
-        router._PROBE_TIMEOUT_SECONDS,
+        router.settings.probe_budget_seconds,
+        router.settings.probe_timeout_seconds,
         router._PROBE_RETRY_SECONDS,
     )
-    router._PROBE_BUDGET_SECONDS = budget
-    router._PROBE_TIMEOUT_SECONDS = timeout
+    router.settings.probe_budget_seconds = budget
+    router.settings.probe_timeout_seconds = timeout
     router._PROBE_RETRY_SECONDS = retry
     try:
         yield
     finally:
         (
-            router._PROBE_BUDGET_SECONDS,
-            router._PROBE_TIMEOUT_SECONDS,
+            router.settings.probe_budget_seconds,
+            router.settings.probe_timeout_seconds,
             router._PROBE_RETRY_SECONDS,
         ) = saved
 
@@ -1729,10 +1729,10 @@ async def t29_discovery_stops_at_first_match():
     print("T29: discovery stops at the first match instead of waiting out the budget")
     reset()
     project = _fake_path("project_a")
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9951  # 9951 keeps stalling, 9952 has the project
-    router._PORT_COUNT = 2
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9951  # 9951 keeps stalling, 9952 has the project
+    router.settings.port_count = 2
     match_url = "http://127.0.0.1:9952/stream"
     router._session_ids[match_url] = "s1"
 
@@ -1746,8 +1746,8 @@ async def t29_discovery_stops_at_first_match():
     router._http = mock
 
     with tempfile.TemporaryDirectory() as tmp:
-        old_cache_path = router._CACHE_PATH
-        router._CACHE_PATH = Path(tmp) / "cache.json"
+        old_cache_path = router.settings.cache_path
+        router.settings.cache_path = Path(tmp) / "cache.json"
         try:
             with probe_timing(budget=5.0, timeout=0.05):
                 started = time.monotonic()
@@ -1757,9 +1757,9 @@ async def t29_discovery_stops_at_first_match():
             assert elapsed < 2.0, f"first match should end discovery early, took {elapsed:.2f}s"
             print(f"  {P} routed to the matching IDE after {elapsed * 1000:.0f}ms (budget 5s)\n")
         finally:
-            router._CACHE_PATH = old_cache_path
-            router._PORT_START = old_start
-            router._PORT_COUNT = old_count
+            router.settings.cache_path = old_cache_path
+            router.settings.port_start = old_start
+            router.settings.port_count = old_count
             reset()
 
 
@@ -1769,10 +1769,10 @@ async def t30_discovery_inconclusive_raises_busy():
     reset()
     project = _fake_path("project_a")
     norm = router._norm(project)
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9949  # 9949 is closed, 9950 keeps stalling
-    router._PORT_COUNT = 2
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9949  # 9949 is closed, 9950 keeps stalling
+    router.settings.port_count = 2
 
     async def smart_post(target_url, **kw):
         if target_url.endswith(":9950/stream"):
@@ -1837,8 +1837,8 @@ async def t30_discovery_inconclusive_raises_busy():
             print(f"  {P} {what}: IdeBusyError, not 'No IDE found'")
         print()
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
 
 
@@ -1904,10 +1904,10 @@ async def t31_probe_uses_probe_timeout():
 
     # tools/list goes to every candidate port, dead or alive: it waits no longer
     # than a probe.
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9948
-    router._PORT_COUNT = 1
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9948
+    router.settings.port_count = 1
     router._session_ids[url] = "s1"
     tool = {"name": "get_repositories", "inputSchema": {"type": "object"}}
     mock, box = make_mock([make_json_resp({"tools": [tool]}, url=url)])
@@ -1924,10 +1924,10 @@ async def t31_probe_uses_probe_timeout():
         router._http = mock
         with probe_timing(budget=5.0, timeout=None):
             await router.handle_list_tools()
-        assert_read_timeout(mock.post.call_args.kwargs["timeout"], router._READ_TIMEOUT_SECONDS)
+        assert_read_timeout(mock.post.call_args.kwargs["timeout"], router.settings.read_timeout_seconds)
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
     print(f"  {P} tools/list waits no longer than a probe, by the global read timeout if that is off\n")
 
@@ -1955,10 +1955,10 @@ def t14_timeout_schema_classification():
 async def t15_tool_list_records_timeout_semantics():
     print("T15: tool list records timeout semantics without schema pollution")
     reset()
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9969
-    router._PORT_COUNT = 1
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9969
+    router.settings.port_count = 1
     tool_schema = {
         "type": "object",
         "properties": {"timeout": {"type": "integer", "description": "Timeout in milliseconds"}},
@@ -2057,8 +2057,8 @@ async def t15_tool_list_records_timeout_semantics():
             )
         print(f"  {P} a definition that does not read as a tool is cut down to three fields")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
     print()
 
@@ -2126,7 +2126,7 @@ async def t17_ambiguous_timeout_uses_default():
             "future_tool",
             {"projectPath": _fake_path("project_a"), "timeout": 120000},
         )
-        assert_read_timeout(calls[0][1]["timeout"], router._READ_TIMEOUT_SECONDS)
+        assert_read_timeout(calls[0][1]["timeout"], router.settings.read_timeout_seconds)
         print(f"  {P} ambiguous timeout did not override router default\n")
     finally:
         router._resolve_route = old_route
@@ -2259,10 +2259,10 @@ async def t23_unknown_block_falls_back_to_json():
 async def t24_sdk_handler_reports_iserror():
     print("T24: SDK-wrapped handler delivers isError and structuredContent")
     reset()
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9964
-    router._PORT_COUNT = 1
+    old_start = router.settings.port_start
+    old_count = router.settings.port_count
+    router.settings.port_start = 9964
+    router.settings.port_count = 1
     tool_schema = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
     ide_result = {
         "isError": True,
@@ -2302,8 +2302,8 @@ async def t24_sdk_handler_reports_iserror():
         assert response.root.content[0].text == "Tool `missing_tool` not found"
         print(f"  {P} CallToolRequest answered with isError=True and the IDE's text\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router.settings.port_start = old_start
+        router.settings.port_count = old_count
         reset()
 
 
@@ -2344,8 +2344,8 @@ def stub_ide(tools):
     Yields the mocked HTTP client, which records every request the router sends. Enter
     it after ``settings_from``, which reloads the settings and with them the port range.
     """
-    old_start, old_count = router._PORT_START, router._PORT_COUNT
-    router._PORT_START, router._PORT_COUNT = 9963, 1
+    old_start, old_count = router.settings.port_start, router.settings.port_count
+    router.settings.port_start, router.settings.port_count = 9963, 1
     reset()
     router._session_ids["http://127.0.0.1:9963/stream"] = "s1"  # no handshake needed
 
@@ -2365,7 +2365,7 @@ def stub_ide(tools):
     try:
         yield mock
     finally:
-        router._PORT_START, router._PORT_COUNT = old_start, old_count
+        router.settings.port_start, router.settings.port_count = old_start, old_count
         reset()
 
 
@@ -2376,31 +2376,31 @@ def t53_deny_tools_setting():
         config = Path(tmp) / "config.json"
 
         with settings_from(_NO_CONFIG, **NO_ENV):
-            assert router._DENY_TOOLS == frozenset(), router._DENY_TOOLS
+            assert router.settings.deny_tools == frozenset(), router.settings.deny_tools
             print(f"  {P} off by default: nothing is kept from the client")
 
         write_config(config, {"denyTools": ["execute_tool", "run_configuration", "execute_tool"]})
         with settings_from(config, **NO_ENV) as problems:
             assert problems == [], problems
-            assert router._DENY_TOOLS == frozenset({"execute_tool", "run_configuration"})
+            assert router.settings.deny_tools == frozenset({"execute_tool", "run_configuration"})
             print(f"  {P} config file: a list of names; duplicates collapse")
 
         write_config(config, {"denyTools": []})
         with settings_from(config, **NO_ENV) as problems:
-            assert problems == [] and router._DENY_TOOLS == frozenset()
+            assert problems == [] and router.settings.deny_tools == frozenset()
             print(f"  {P} an empty list keeps nothing back, like the default")
 
         write_config(config, {"denyTools": ["run_configuration"]})
         with settings_from(
             config, **(NO_ENV | {"JBMCP_DENY_TOOLS": "execute_tool, get_repositories ,"})
         ):
-            assert router._DENY_TOOLS == frozenset({"execute_tool", "get_repositories"})
+            assert router.settings.deny_tools == frozenset({"execute_tool", "get_repositories"})
             print(f"  {P} JBMCP_DENY_TOOLS: comma-separated, and it overrides the file")
 
         for bad in ("execute_tool", {"name": "execute_tool"}, ["execute_tool", ""], ["x", 7]):
             write_config(config, {"denyTools": bad})
             with settings_from(config, **NO_ENV) as problems:
-                assert router._DENY_TOOLS == frozenset(), (bad, router._DENY_TOOLS)
+                assert router.settings.deny_tools == frozenset(), (bad, router.settings.deny_tools)
                 assert len(problems) == 1 and "'denyTools'" in problems[0], (bad, problems)
                 print(f"  {P} denyTools={bad!r}: reported and ignored, nothing kept back")
     print()
@@ -2689,15 +2689,15 @@ def t58_open_settings():
         })
         with settings_from(config, **NO_ENV) as problems:
             assert problems == [], problems
-            assert router._AUTO_OPEN is True
-            assert router._OPEN_COMMANDS == {
+            assert router.settings.auto_open is True
+            assert router.settings.open_commands == {
                 "GoLand": (*OPEN_COMMAND, "{project}"),
                 "PyCharm": ("/path/to/pycharm.sh",),
             }
-            assert router._IDE_FOR_PROJECT == projects
-            assert router._OPEN_TIMEOUT_SECONDS == 30.0
-            assert router._OPEN_SETTLE_SECONDS is None
-            assert router._TOOLS_CACHE_PATH == Path(tmp) / "tools.json"
+            assert router.settings.ide_for_project == projects
+            assert router.settings.open_timeout_seconds == 30.0
+            assert router.settings.open_settle_seconds is None
+            assert router.settings.tools_cache_path == Path(tmp) / "tools.json"
             print(f"  {P} the file gives the commands, the IDE per project, and the timings")
 
         env = NO_ENV | {
@@ -2707,19 +2707,19 @@ def t58_open_settings():
             "JBMCP_TOOLS_CACHE": str(Path(tmp) / "elsewhere.json"),
         }
         with settings_from(config, **env):
-            assert router._AUTO_OPEN is True
-            assert router._OPEN_TIMEOUT_SECONDS == 12.5
-            assert router._OPEN_SETTLE_SECONDS is None
-            assert router._TOOLS_CACHE_PATH == Path(tmp) / "elsewhere.json"
-            assert router._OPEN_COMMANDS and router._IDE_FOR_PROJECT, "the file still gives these"
+            assert router.settings.auto_open is True
+            assert router.settings.open_timeout_seconds == 12.5
+            assert router.settings.open_settle_seconds is None
+            assert router.settings.tools_cache_path == Path(tmp) / "elsewhere.json"
+            assert router.settings.open_commands and router.settings.ide_for_project, "the file still gives these"
             print(f"  {P} JBMCP_AUTO_OPEN, JBMCP_OPEN_TIMEOUT, JBMCP_OPEN_SETTLE_SECONDS and")
             print(f"  {P}   JBMCP_TOOLS_CACHE win over the file")
 
         # It is a real switch: the false spellings turn it off where the file has it on.
         for off in ("0", "false", "NO", " Off "):
             with settings_from(config, **(NO_ENV | {"JBMCP_AUTO_OPEN": off})):
-                assert router._AUTO_OPEN is False, off
-                assert router._OPEN_COMMANDS, "the rest of the file still applies"
+                assert router.settings.auto_open is False, off
+                assert router.settings.open_commands, "the rest of the file still applies"
         print(f"  {P} JBMCP_AUTO_OPEN=0, false, no or off turns it off although the file has it on")
 
         # An invalid value is reported and ignored, and costs only its own setting.
@@ -2740,8 +2740,8 @@ def t58_open_settings():
             write_config(config, bad)
             with settings_from(config, **NO_ENV) as problems:
                 assert len(problems) == 1 and expected in problems[0], (bad, problems)
-                assert router._OPEN_COMMANDS == {} and router._IDE_FOR_PROJECT == {}, bad
-                assert router._AUTO_OPEN is False and router._OPEN_TIMEOUT_SECONDS == 150.0, bad
+                assert router.settings.open_commands == {} and router.settings.ide_for_project == {}, bad
+                assert router.settings.auto_open is False and router.settings.open_timeout_seconds == 150.0, bad
         print(f"  {P} an unknown IDE, or a malformed command or mapping, is reported, not fatal")
 
         # An invalid environment variable still stops the router.
@@ -3553,7 +3553,7 @@ async def t72_silent_ide_keeps_its_tools():
             """What a tool becomes on the wire, fields that are unset left out."""
             return tool.model_dump(mode="json", by_alias=True, exclude_none=True)
 
-        old_start, old_count = router._PORT_START, router._PORT_COUNT
+        old_start, old_count = router.settings.port_start, router.settings.port_count
         second = ["answers"]  # what the IDE on 9962 does
         first_gives = ["tools"]  # "tools", "nothing" or "later"
 
@@ -3582,7 +3582,7 @@ async def t72_silent_ide_keeps_its_tools():
 
                 def ask(second_ide):
                     reset()  # as a router that has just started knows no tool's timeout semantics
-                    router._PORT_START, router._PORT_COUNT = 9961, 2
+                    router.settings.port_start, router.settings.port_count = 9961, 2
                     for port in (9961, 9962):
                         router._session_ids[f"http://127.0.0.1:{port}/stream"] = "s1"
                     second[0] = second_ide
@@ -3661,7 +3661,7 @@ async def t72_silent_ide_keeps_its_tools():
                 assert list(kept()) == [*names(first), "get_run_context"], kept()
                 print(f"  {P} what another process kept meanwhile is merged with, under the lock\n")
         finally:
-            router._PORT_START, router._PORT_COUNT = old_start, old_count
+            router.settings.port_start, router.settings.port_count = old_start, old_count
             reset()
 
 
