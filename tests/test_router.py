@@ -12,12 +12,14 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, patch
 from xml.sax.saxutils import quoteattr
 
 import httpx
 import pytest
 from mcp import types
+from mcp.client.session import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
 
 # Tests that run on the default settings write whatever files those name. Point the
 # files at a scratch directory, removed when the run ends: a fake route or tool list
@@ -1984,8 +1986,8 @@ async def test_t15_tool_list_records_timeout_semantics():
         tools = await listed({"name": "execute_run_configuration", "inputSchema": tool_schema})
         assert "execute_run_configuration" in transport._millisecond_timeout_tools
         assert "execute_run_configuration" not in transport._ambiguous_timeout_tools
-        assert tools[0].inputSchema == tool_schema
-        assert list(tools[0].inputSchema["properties"]) == ["timeout"]
+        assert tools[0].input_schema == tool_schema
+        assert list(tools[0].input_schema["properties"]) == ["timeout"]
         print(f"  {P} records millisecond timeout and leaves IDE schema unchanged")
 
         # A definition reaches the client as the IDE gave it, not cut down to three
@@ -2018,10 +2020,8 @@ async def test_t15_tool_list_records_timeout_semantics():
         reset()
         mock, _ = make_mock([*init_seq(), make_json_resp({"tools": [definition]})])
         transport._http = mock
-        response = await server.server.request_handlers[types.ListToolsRequest](
-            types.ListToolsRequest(method="tools/list")
-        )
-        assert [as_sent(tool) for tool in response.root.tools] == [definition]
+        response = await server._on_list_tools(_ctx(), None)
+        assert [as_sent(tool) for tool in response.tools] == [definition]
         print(f"  {P} the list the SDK returns keeps those fields too")
 
         # What upstream has always done for a tool that comes without a schema.
@@ -2205,13 +2205,13 @@ async def test_t20_iserror_passthrough():
     error_text = "Tool `no_such_tool` not found"
     result = await routed_call({"isError": True, "content": [{"type": "text", "text": error_text}]})
     assert isinstance(result, types.CallToolResult), type(result)
-    assert result.isError is True, "IDE error must not be reported as success"
+    assert result.is_error is True, "IDE error must not be reported as success"
     assert result.content[0].text == error_text
     print(f"  {P} isError=True forwarded together with the IDE's error text")
 
     result = await routed_call({"content": [{"type": "text", "text": "ok"}]})
-    assert result.isError is False
-    assert result.structuredContent is None
+    assert result.is_error is False
+    assert result.structured_content is None
     print(f"  {P} result without isError / structuredContent stays a plain success\n")
 
 
@@ -2224,7 +2224,7 @@ async def test_t21_structured_content_passthrough():
         "content": [{"type": "text", "text": json.dumps(structured)}],
         "structuredContent": structured,
     })
-    assert result.structuredContent == structured
+    assert result.structured_content == structured
     assert json.loads(result.content[0].text) == structured
     print(f"  {P} structuredContent returned as-is next to the untouched text block\n")
 
@@ -2292,19 +2292,28 @@ async def test_t24_sdk_handler_reports_iserror():
     transport._http = mock
 
     try:
-        handler = server.server.request_handlers[types.CallToolRequest]
-        response = await handler(
-            types.CallToolRequest(
-                method="tools/call",
-                params=types.CallToolRequestParams(
-                    name="missing_tool",
-                    arguments={"projectPath": _fake_path("project_a")},
-                ),
-            )
+        response = await server._on_call_tool(
+            _ctx(),
+            types.CallToolRequestParams(
+                name="missing_tool",
+                arguments={"projectPath": _fake_path("project_a")},
+            ),
         )
-        assert response.root.isError is True, "client must see the IDE failure"
-        assert response.root.content[0].text == "Tool `missing_tool` not found"
-        print(f"  {P} CallToolRequest answered with isError=True and the IDE's text\n")
+        assert response.is_error is True, "client must see the IDE failure"
+        assert response.content[0].text == "Tool `missing_tool` not found"
+        print(f"  {P} CallToolRequest answered with isError=True and the IDE's text")
+
+        # A failure of the router's own reaches the client the same way: raised by
+        # the router, it is still answered with isError set and the message as its
+        # text, not as a protocol error. The 1.x SDK did this around the handler;
+        # the adapter does it now.
+        message = f"No JetBrains IDE found for project: {_fake_path('project_a')}"
+        with patch.object(server, "handle_call_tool", AsyncMock(side_effect=RuntimeError(message))):
+            response = await server._on_call_tool(
+                _ctx(), types.CallToolRequestParams(name="get_repositories", arguments={})
+            )
+        assert response.is_error is True and response.content[0].text == message, response
+        print(f"  {P} raised by the router itself: isError=True with its message, not a protocol error\n")
     finally:
         settings.port_start = old_start
         settings.port_count = old_count
@@ -2438,7 +2447,7 @@ async def test_t55_denied_tool_call_is_refused_without_routing():
                 "execute_tool", {"projectPath": _fake_path("project_a"), "command": "make"}
             )
             assert isinstance(result, types.CallToolResult), type(result)
-            assert result.isError is True, "the client must see the refusal as an error"
+            assert result.is_error is True, "the client must see the refusal as an error"
             assert "execute_tool" in result.content[0].text, result.content[0].text
             assert "denyTools" in result.content[0].text, result.content[0].text
             assert not mock.post.called, "a refused call must not reach an IDE or probe"
@@ -2460,10 +2469,10 @@ async def test_t56_probes_survive_denying_the_probe_tool():
             assert cache._norm(project) in cache._route_cache
 
             result = await server.handle_call_tool("get_file_text_by_path", {"projectPath": project})
-            assert result.isError is False and result.content[0].text == "ok"
+            assert result.is_error is False and result.content[0].text == "ok"
 
             refused = await server.handle_call_tool("get_repositories", {"projectPath": project})
-            assert refused.isError is True, "the client still cannot call it"
+            assert refused.is_error is True, "the client still cannot call it"
             names = [tool.name for tool in await server.handle_list_tools()]
             assert "get_repositories" not in names, names
             print(f"  {P} the router's own probes are not subject to denyTools")
@@ -2476,26 +2485,21 @@ async def test_t57_sdk_handler_refuses_denied_tool():
     with tempfile.TemporaryDirectory() as tmp:
         config = deny_config(tmp, "execute_tool")
         with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
-            list_handler = server.server.request_handlers[types.ListToolsRequest]
-            call_handler = server.server.request_handlers[types.CallToolRequest]
-
-            listed = await list_handler(types.ListToolsRequest(method="tools/list"))
-            assert [tool.name for tool in listed.root.tools] == [
+            listed = await server._on_list_tools(_ctx(), None)
+            assert [tool.name for tool in listed.tools] == [
                 "get_file_text_by_path",
                 "get_repositories",
             ]
 
-            response = await call_handler(
-                types.CallToolRequest(
-                    method="tools/call",
-                    params=types.CallToolRequestParams(
-                        name="execute_tool",
-                        arguments={"projectPath": _fake_path("project_a")},
-                    ),
-                )
+            response = await server._on_call_tool(
+                _ctx(),
+                types.CallToolRequestParams(
+                    name="execute_tool",
+                    arguments={"projectPath": _fake_path("project_a")},
+                ),
             )
-            assert response.root.isError is True, "the client must see the refusal as an error"
-            assert "execute_tool" in response.root.content[0].text
+            assert response.is_error is True, "the client must see the refusal as an error"
+            assert "execute_tool" in response.content[0].text
 
             forwarded = [
                 call.kwargs["json"]["params"]["name"]
@@ -2930,8 +2934,8 @@ async def test_t62_closed_project_is_opened_by_starting_its_ide():
             assert ide.launches == [("GoLand", svc)], ide.launches
             print(f"  {P} GoLand was started once, with the project root and not the directory asked for")
             assert isinstance(result, types.CallToolResult)
-            assert result.isError is False and len(result.content) == 2, result
-            assert result.content[0].text == '{"ok":true}' and result.structuredContent == {"roots": []}
+            assert result.is_error is False and len(result.content) == 2, result
+            assert result.content[0].text == '{"ok":true}' and result.structured_content == {"roots": []}
             assert "GoLand" in result.content[1].text and "indexing" in result.content[1].text, result
             print(f"  {P} the IDE's blocks and structuredContent came through as they were")
             print(f"  {P}   with a note of its own appended: just opened, may still be indexing")
@@ -2947,7 +2951,7 @@ async def test_t62_closed_project_is_opened_by_starting_its_ide():
 
             # The next call finds the route; nothing is started again and nothing is noted.
             result = await server.handle_call_tool("get_file_text_by_path", {"projectPath": str(inside)})
-            assert result.isError is False and len(result.content) == 1, result
+            assert result.is_error is False and len(result.content) == 1, result
             assert ide.launches == [("GoLand", svc)]
             assert autoopen._opening == {}, "the opening is forgotten once it is over"
             print(f"  {P} the next call is routed by the cache, with no second start and no note")
@@ -3039,7 +3043,7 @@ async def test_t65_opening_that_does_not_happen_is_reported_once():
             # Once the IDE that was started has the project, a retry is routed to it.
             ide.opens = True
             result = await server.handle_call_tool("get_file_text_by_path", {"projectPath": str(svc)})
-            assert result.isError is False and len(result.content) == 1, result
+            assert result.is_error is False and len(result.content) == 1, result
             assert ide.launches == [("GoLand", svc)], "the IDE that is running is used, not started again"
             assert cache._route_cache[cache._norm(str(svc))] == "http://127.0.0.1:64422/stream"
             print(f"  {P} once that IDE has the project, a retry is routed to it, with no second start\n")
@@ -3400,21 +3404,14 @@ class _Session:
         self.told.append("tools/list_changed")
 
 
-@contextmanager
-def in_request(session):
-    """Make server.request_context answer as it does during a request, with ``session``."""
-    with patch.object(
-        type(server.server),
-        "request_context",
-        new_callable=PropertyMock,
-        return_value=SimpleNamespace(session=session),
-    ):
-        yield
+def _ctx(session=None):
+    """The least an SDK request context carries for the router: the client's session."""
+    return SimpleNamespace(session=session)
 
 
 async def test_t70_client_is_told_when_the_tool_list_changes():
     print("T70: the client is told to fetch the tools again when a started IDE changes the list")
-    assert cli._initialization_options().capabilities.tools.listChanged is True, (
+    assert cli._initialization_options().capabilities.tools.list_changed is True, (
         "the client must be told it may get such notices"
     )
     print(f"  {P} the server declares tools.listChanged when it initialises")
@@ -3425,28 +3422,29 @@ async def test_t70_client_is_told_when_the_tool_list_changes():
         ide = StartableIde(64422, svc, tools=IDE_TOOLS)
         session = _Session()
         with open_settings(root, tmp), started_ide(ide):
-            with in_request(session):
-                result = await server.handle_call_tool("get_file_text_by_path", {"projectPath": str(svc)})
-                assert result.isError is False, result
-                assert session.told == [], "the result does not wait for the announcement"
-                await finish_background()
-                assert session.told == ["tools/list_changed"], session.told
-                assert server._listed_tools == {tool["name"] for tool in IDE_TOOLS}
-                print(f"  {P} after the IDE was started: one tools/list_changed, sent in the background")
+            result = await server.handle_call_tool(
+                "get_file_text_by_path", {"projectPath": str(svc)}, session=session
+            )
+            assert result.is_error is False, result
+            assert session.told == [], "the result does not wait for the announcement"
+            await finish_background()
+            assert session.told == ["tools/list_changed"], session.told
+            assert server._listed_tools == {tool["name"] for tool in IDE_TOOLS}
+            print(f"  {P} after the IDE was started: one tools/list_changed, sent in the background")
 
-                # The client has that list now: there is nothing to tell it.
-                await server._announce_tools_if_changed(session)
-                assert session.told == ["tools/list_changed"], session.told
-                print(f"  {P} a list the client already has is not announced again")
+            # The client has that list now: there is nothing to tell it.
+            await server._announce_tools_if_changed(session)
+            assert session.told == ["tools/list_changed"], session.told
+            print(f"  {P} a list the client already has is not announced again")
 
-                # The session handed in is the one told, whatever request is current.
-                ide.tools = [*IDE_TOOLS, {"name": "get_run_context", "inputSchema": {"type": "object"}}]
-                other = _Session()
-                with in_request(other):
-                    await server._announce_tools_if_changed(session)
-                assert session.told == ["tools/list_changed"] * 2, session.told
-                assert other.told == [], "the session of another request was told instead"
-                print(f"  {P} the session handed in is told, not whichever one the context holds")
+            # The session handed in is the one told: it goes where the call hands it,
+            # and to no other session.
+            ide.tools = [*IDE_TOOLS, {"name": "get_run_context", "inputSchema": {"type": "object"}}]
+            other = _Session()
+            await server._announce_tools_if_changed(session)
+            assert session.told == ["tools/list_changed"] * 2, session.told
+            assert other.told == [], "the session of another request was told instead"
+            print(f"  {P} the session handed in is the one told")
 
             # Outside a request there is no session to tell, so no notice goes out. The
             # list is taken afresh all the same: _open_project_tool() answers by what the
@@ -3704,15 +3702,13 @@ async def test_t73_open_project_stands_in():
             assert [tool.name for tool in offered] == ["open_project"]
             stand_in = offered[0]
             assert "No IDE is running" in stand_in.description, stand_in.description
-            assert set(stand_in.inputSchema["properties"]) == {"projectPath"}
+            assert set(stand_in.input_schema["properties"]) == {"projectPath"}
             # It starts an IDE, which is no read, undoes nothing, and is repeatable.
-            assert stand_in.annotations.readOnlyHint is False, stand_in.annotations
-            assert stand_in.annotations.destructiveHint is False, stand_in.annotations
-            assert stand_in.annotations.idempotentHint is True, stand_in.annotations
-            response = await server.server.request_handlers[types.ListToolsRequest](
-                types.ListToolsRequest(method="tools/list")
-            )
-            assert [tool.name for tool in response.root.tools] == ["open_project"]
+            assert stand_in.annotations.read_only_hint is False, stand_in.annotations
+            assert stand_in.annotations.destructive_hint is False, stand_in.annotations
+            assert stand_in.annotations.idempotent_hint is True, stand_in.annotations
+            response = await server._on_list_tools(_ctx(), None)
+            assert [tool.name for tool in response.tools] == ["open_project"]
             print(f"  {P} no list kept and no IDE answering: open_project alone, as the SDK gives it out")
 
             # Once there is a list, kept in the file or given by an IDE, the stand-in
@@ -3748,12 +3744,13 @@ async def test_t73_open_project_stands_in():
             assert not (Path(tmp) / "tools.json").exists()
 
             # A project no IDE has opened before gets nothing started, as always.
-            with in_request(session):
-                try:
-                    await server.handle_call_tool("open_project", {"projectPath": str(svc.parent / "nowhere")})
-                    raise AssertionError("a project no IDE knows must not be opened")
-                except RuntimeError as error:
-                    message = str(error)
+            try:
+                await server.handle_call_tool(
+                    "open_project", {"projectPath": str(svc.parent / "nowhere")}, session=session
+                )
+                raise AssertionError("a project no IDE knows must not be opened")
+            except RuntimeError as error:
+                message = str(error)
             assert message.startswith("No JetBrains IDE found for project:"), message
             assert ide.launches == [] and session.told == [], (ide.launches, session.told)
             print(f"  {P} called for a project no IDE opened before: the usual error, nothing started")
@@ -3761,9 +3758,10 @@ async def test_t73_open_project_stands_in():
             # One call is the whole cold start. The project root is what gets opened,
             # the IDE's tools take the stand-in's place, and the client is told so
             # before the answer returns: the call has no point until it is.
-            with in_request(session):
-                result = await server.handle_call_tool("open_project", {"projectPath": str(svc / "pkg")})
-            assert result.isError is False, result
+            result = await server.handle_call_tool(
+                "open_project", {"projectPath": str(svc / "pkg")}, session=session
+            )
+            assert result.is_error is False, result
             text = result.content[0].text
             assert f"The router just had GoLand open {svc}." in text, text
             assert "the client has been told to fetch the list again" in text, text
@@ -3778,7 +3776,7 @@ async def test_t73_open_project_stands_in():
 
             # The tools are back, and with them the name belongs to the IDEs again.
             result = await server.handle_call_tool("open_project", {"projectPath": str(svc)})
-            assert result.isError is False and result.content[0].text == "ok", result
+            assert result.is_error is False and result.content[0].text == "ok", result
             assert ide.requests[-1][1]["params"]["name"] == "open_project"
             print(f"  {P} once the IDE's tools are in place, the name is the IDE's own again")
 
@@ -3792,7 +3790,7 @@ async def test_t73_open_project_stands_in():
             assert offered == [*names(IDE_TOOLS), "open_project"], offered
             assert server._stand_in_listed is False, "an IDE's tool of that name is not the stand-in"
             result = await server.handle_call_tool("open_project", {"projectPath": str(svc)})
-            assert result.isError is False and result.content[0].text == "ok", result
+            assert result.is_error is False and result.content[0].text == "ok", result
             assert ide.requests[-1][1]["params"]["name"] == "open_project"
             assert ide.launches == [("GoLand", svc)], "the IDE that is running is called, not started again"
             print(f"  {P} an IDE started for the stand-in has a tool of that name:")
@@ -3813,35 +3811,35 @@ async def test_t73_open_project_stands_in():
             assert offered == [*names(IDE_TOOLS), "open_project"], offered
             assert server._stand_in_listed is False, "an IDE's tool of that name is not the stand-in"
             result = await server.handle_call_tool("open_project", {"projectPath": str(svc)})
-            assert result.isError is False and result.content[0].text == "ok", result
+            assert result.is_error is False and result.content[0].text == "ok", result
             assert ide.requests[-1][1]["params"]["name"] == "open_project"
             assert ide.launches == [], "an IDE that is running is called, not started"
             print(f"  {P} an IDE with a tool of that name: the name is the IDE's, and the call goes to it")
 
-    # Through the SDK, which takes the tool from the list to check the call against.
+    # Through the SDK's handler, the entry point a client's call arrives at.
     with tempfile.TemporaryDirectory() as tmp:
         svc = service_project(tmp)
         root = Path(tmp) / "config"
         recent_config(root, "GoLand2026.3", [(svc, 10)])
         ide = StartableIde(64422, svc, tools=IDE_TOOLS)
         session = _Session()
-        with open_settings(root, tmp), started_ide(ide), in_request(session):
-            server.server._tool_cache.clear()  # what a router that has just started has
-            response = await server.server.request_handlers[types.CallToolRequest](
-                types.CallToolRequest(
-                    method="tools/call",
-                    params=types.CallToolRequestParams(
-                        name="open_project", arguments={"projectPath": str(svc / "pkg")}
-                    ),
-                )
+        with open_settings(root, tmp), started_ide(ide):
+            # The client lists the tools before it calls: the stand-in is what it is
+            # offered, and it is the call that starts the IDE.
+            assert await listing() == ["open_project"]
+            response = await server._on_call_tool(
+                _ctx(session),
+                types.CallToolRequestParams(
+                    name="open_project", arguments={"projectPath": str(svc / "pkg")}
+                ),
             )
-            assert response.root.isError is False, response.root
+            assert response.is_error is False, response
             assert ide.launches == [("GoLand", svc)], ide.launches
             assert session.told == ["tools/list_changed"], session.told
             assert server._listed_tools == set(names(IDE_TOOLS)), server._listed_tools
             kept = json.loads((Path(tmp) / "tools.json").read_text(encoding="utf-8"))["tools"]
             assert names(kept) == names(IDE_TOOLS), kept
-            print(f"  {P} through the SDK's handler: listed, checked against its schema, and answered")
+            print(f"  {P} through the SDK's handler: the stand-in is answered and the client is told")
 
     # The call need not come while a request is being answered: outside one there is no
     # session, so no client can be told. The list is taken afresh all the same, because
@@ -3858,7 +3856,7 @@ async def test_t73_open_project_stands_in():
 
             # Not in a request, so the router has no session to tell.
             result = await server.handle_call_tool("open_project", {"projectPath": str(svc)})
-            assert result.isError is False, result
+            assert result.is_error is False, result
             text = result.content[0].text
             assert f"The router just had GoLand open {svc}." in text, text
             assert "Its tools have taken the place of this one" in text, text
@@ -3886,9 +3884,10 @@ async def test_t73_open_project_stands_in():
                 return await real_post(target_url, **kw)
 
             transport._http.post.side_effect = no_tool_list
-            with in_request(session):
-                result = await server.handle_call_tool("open_project", {"projectPath": str(svc)})
-            assert result.isError is False, result
+            result = await server.handle_call_tool(
+                "open_project", {"projectPath": str(svc)}, session=session
+            )
+            assert result.is_error is False, result
             text = result.content[0].text
             assert f"{svc} was just opened in GoLand" in text, text
             assert "has not answered the router's request for its tools yet" in text, text
@@ -3898,3 +3897,131 @@ async def test_t73_open_project_stands_in():
             assert await listing() == ["open_project"]
             assert not (Path(tmp) / "tools.json").exists()
             print(f"  {P} an IDE that started but gives no list yet: the stand-in stays\n")
+
+
+# ── T74: the changed-list notice reaches a real client over the real pipeline ─
+async def test_t74_list_changed_reaches_the_client_over_a_real_session():
+    print("T74: a real ClientSession over memory streams receives the changed-list notice")
+
+    # The client keeps every server notification it is handed, and the event
+    # fires on the one this test waits for. ClientSession._on_notify() in the
+    # SDK parses each incoming notification and tees it to message_handler,
+    # so nothing here is faked: the notice must survive the real Server.run(),
+    # the real ServerSession and the JSON-RPC message stream.
+    notifications: list[str] = []
+    changed = asyncio.Event()
+
+    async def on_message(message):
+        if isinstance(message, types.ServerNotification):
+            notifications.append(message.method)
+            if message.method == "notifications/tools/list_changed":
+                changed.set()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        recent_config(root, "GoLand2026.3", [(svc, 10)])
+        ide = StartableIde(64422, svc, tools=IDE_TOOLS)
+        with open_settings(root, tmp), started_ide(ide):
+            async with create_client_server_memory_streams() as (client_streams, server_streams):
+                client_read, client_write = client_streams
+                server_read, server_write = server_streams
+                run_task = asyncio.ensure_future(
+                    server.server.run(
+                        server_read,
+                        server_write,
+                        cli._initialization_options(),
+                        raise_exceptions=True,
+                    )
+                )
+                try:
+                    async with ClientSession(
+                        client_read, client_write, message_handler=on_message
+                    ) as session:
+                        init = await asyncio.wait_for(session.initialize(), 10)
+                        assert init.server_info.version == jetbrains_mcp_router.__version__, init.server_info
+                        print(f"  {P} initialize reports serverInfo version {init.server_info.version!r}")
+                        tools = await asyncio.wait_for(session.list_tools(), 10)
+                        assert [tool.name for tool in tools.tools] == ["open_project"], tools
+                        print(f"  {P} with no IDE answering, the client is offered the stand-in alone")
+
+                        with patch.object(autoopen, "_launch_ide", ide.start):
+                            result = await asyncio.wait_for(
+                                session.call_tool("open_project", {"projectPath": str(svc / "pkg")}),
+                                30,
+                            )
+                        assert result.is_error is False, result
+                        assert ide.launches == [("GoLand", svc)], ide.launches
+                        print(f"  {P} the call started the IDE, and its tools took the stand-in's place")
+
+                        await asyncio.wait_for(changed.wait(), 5)
+                        assert notifications == ["notifications/tools/list_changed"], notifications
+                        print(f"  {P} the client received notifications/tools/list_changed")
+
+                        tools = await asyncio.wait_for(session.list_tools(), 10)
+                        assert [tool.name for tool in tools.tools] == [
+                            tool["name"] for tool in IDE_TOOLS
+                        ], tools
+                        print(f"  {P} a fresh tools/list no longer offers the stand-in")
+
+                        # A call that leaves the list as it is announces nothing. The
+                        # background tasks, if any, are waited out first, so an
+                        # announcement still in flight cannot slip in afterwards.
+                        result = await asyncio.wait_for(
+                            session.call_tool("get_file_text_by_path", {"projectPath": str(svc)}),
+                            30,
+                        )
+                        assert result.is_error is False, result
+                        await finish_background()
+                        await asyncio.sleep(0.2)
+                        assert notifications == ["notifications/tools/list_changed"], notifications
+                        print(f"  {P} a call that changes nothing brings no second notification")
+                finally:
+                    # The client is gone, so the server loop has nothing left to read.
+                    await asyncio.wait_for(run_task, 10)
+
+
+# ── T75: shutdown cancels the background tasks before the IDE client closes ───
+async def test_t75_shutdown_stops_background_tasks_before_the_ide_client():
+    print("T75: cli._close() cancels background tasks before closing the IDE HTTP client")
+    events = []  # what happened, in order: "cancelled" then "aclose"
+    running = asyncio.Event()
+
+    async def hang():
+        running.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+
+    async def aclose():
+        events.append("aclose")
+
+    # The IDE client is whatever the tests before this one left behind, or nothing
+    # at all: transport._http is only declared, never assigned, until a router runs.
+    # So the test puts its own in and takes it back out, whatever it found.
+    had_http = hasattr(transport, "_http")
+    saved_http = getattr(transport, "_http", None)
+    task = asyncio.ensure_future(hang())
+    try:
+        server._background.add(task)
+        await asyncio.wait_for(running.wait(), 5)
+        mock_http = AsyncMock()
+        mock_http.aclose.side_effect = aclose
+        transport._http = mock_http
+        await cli._close()
+        assert task.cancelled(), "the hanging task must end up cancelled"
+        assert mock_http.aclose.await_count == 1, mock_http.aclose.await_count
+        assert events == ["cancelled", "aclose"], events
+        print(f"  {P} the task was cancelled first, then the client was closed, exactly once")
+    finally:
+        # Nothing of this test may outlive it: a task left in the set would be
+        # waited for by every later test that drains the background tasks.
+        server._background.discard(task)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if had_http:
+            transport._http = saved_http
+        else:
+            del transport._http

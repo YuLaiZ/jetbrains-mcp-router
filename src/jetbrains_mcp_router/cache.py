@@ -255,7 +255,7 @@ def _load_tools_cache() -> dict[str, types.Tool]:
     for name, tool in tools.items():
         # Same as for a list an IDE gives: a tool's timeout argument only counts for
         # the router's read timeout once its schema has been classified.
-        _remember_tool_timeout_semantics(name, tool.inputSchema)
+        _remember_tool_timeout_semantics(name, tool.input_schema)
     if tools:
         log.info("No IDE answered; using %d tool(s) kept in %s", len(tools), settings.tools_cache_path)
     return tools

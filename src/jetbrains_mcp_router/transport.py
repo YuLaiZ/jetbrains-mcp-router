@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 from mcp import types
 
+from . import __version__
 from .probe import IdeHTTPError, _log_http_failure
 from .settings import _TIMEOUT_UNSET, settings
 
@@ -182,7 +183,7 @@ async def _initialize(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "jetbrains-mcp-router", "version": "0.1.0"},
+            "clientInfo": {"name": "jetbrains-mcp-router", "version": __version__},
         },
     }
     timeout = _timeout(read_timeout)
