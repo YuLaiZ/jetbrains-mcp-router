@@ -1,6 +1,6 @@
-# JetBrains MCP Servers Router
+# JetBrains MCP Router
 
-根据当前项目路径，自动将 MCP 工具调用路由到正确的 JetBrains IDE。
+基于当前项目路径，把 MCP 工具调用路由到正确的 JetBrains IDE 的 Python MCP server。
 
 > **English README**: [README.md](README.md)
 
@@ -29,6 +29,7 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/)（免安装执行）
+- [git](https://git-scm.com/)（克隆仓库用，包发布到 PyPI 之后不再需要）
 - JetBrains IDE 2025.2+，且已启用内置 MCP Server
 
 ## 启用 JetBrains MCP Server
@@ -39,37 +40,44 @@ Server 启动后自动占用从 64342 开始的端口。
 
 ## 快速开始
 
-无需安装，也不必先手动运行：把下面这条命令填进 coding agent 的 MCP 配置，让 agent 来启动路由器。第一次启动时 `uv` 会自动安装依赖。
+无需安装：克隆仓库，让 `uvx` 直接从克隆目录构建并运行路由器。
 
 ```sh
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+git clone https://github.com/YuLaiZ/jetbrains-mcp-router.git
+cd jetbrains-mcp-router
+uvx --from . jetbrains-mcp-router
 ```
 
-第一次启动最慢，因为要下载依赖。网络较慢时，它可能超出 agent 启动 MCP server 的超时；只有在这种情况下，才需要事先自己运行一次这条命令，它的作用只是把依赖放进 `uv` 的缓存。手动运行时，路由器会停在那里等待 stdin 上的 MCP 消息，按 Ctrl+C 结束即可。
+不必手动运行这条命令：把它写进 coding agent 的 MCP 配置（见[在 Coding Agent 中注册](#在-coding-agent-中注册)），让 agent 去启动路由器。第一次启动最慢，`uv` 要解析依赖并构建包；构建出的 wheel 会进入缓存，之后的启动很快。网络较慢时，第一次启动可能超出 agent 启动 MCP server 的超时；只有在这种情况下，才需要事先自己运行一次这条命令，它的作用只是把依赖和构建好的包放进 `uv` 的缓存。手动运行时，路由器会停在那里等待 stdin 上的 MCP 消息，按 Ctrl+C 结束即可。
+
+等这个包发布到 PyPI 之后，`uvx jetbrains-mcp-router` 就够了，无需再克隆。包尚未发布，目前能用的还是上面的形式。
 
 ### 无网络时启动
 
 路由器在线启动过一次之后，可以让之后的启动完全不依赖网络：
 
 ```sh
-uv run --offline /path/to/jetbrains-mcp-servers-router/router.py
+uvx --offline --from . jetbrains-mcp-router
 ```
 
-这不是默认做法，而且依赖前一次在线启动：依赖不在 `uv` 的缓存里时（还没下载过，或已被清理），路由器无法以这种方式启动。
+这不是默认做法，而且依赖前一次在线启动：依赖和构建好的包不在 `uv` 的缓存里时（还没在线跑过，或缓存已被清理），路由器无法以这种方式启动。
 
 ## 在 Coding Agent 中注册
 
-使用 coding agent 内置的 `/mcp add` 命令（或等效操作），以 **stdio** 方式添加路由器。命令填写：
+使用 coding agent 内置的 `/mcp add` 命令（或等效操作），以 **stdio** 方式添加路由器。命令填 `uvx`，参数依次是 `--from`、克隆仓库得到的目录、`jetbrains-mcp-router`：
 
-```
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+```json
+{
+  "command": "uvx",
+  "args": ["--from", "/path/to/jetbrains-mcp-router", "jetbrains-mcp-router"]
+}
 ```
 
-就这样即可：这条命令直接写进 agent 的配置，之前不需要先运行什么。agent 第一次启动路由器时，`uv` 会拉取依赖（网络较慢时见[快速开始](#快速开始)）。
+`/path/to/jetbrains-mcp-router` 就是克隆仓库得到的目录。就这样即可：这条配置直接写进 agent，之前不需要先运行什么。agent 第一次启动路由器时，`uv` 会拉取依赖并构建包（网络较慢时见[快速开始](#快速开始)）。
 
 具体的 `/mcp add` 语法请参考你所使用的 coding agent 文档。
 
-如果开发过程中额外启动了新的 JetBrains IDE，或者某个 IDE 重启后 MCP 端口发生变化，可以在 coding agent 中执行 `/mcp reload`（或等效操作）刷新 MCP tool 列表。
+工具列表变化时，路由器会自己发出标准的 `tools/list_changed` 通知——比如自动打开启动了一个带来专属工具的 IDE 之后。客户端是否重新拉取列表由客户端决定。如果它不刷新，或者某个 IDE 重启后 MCP 端口发生变化，可以执行 `/mcp reload`（或等效操作）刷新 MCP tool 列表。
 
 ### Codex
 
@@ -77,8 +85,8 @@ uv run /path/to/jetbrains-mcp-servers-router/router.py
 
 ```toml
 [mcp_servers.jetbrains-mcp]
-command = "uv"
-args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+command = "uvx"
+args = ["--from", "/path/to/jetbrains-mcp-router", "jetbrains-mcp-router"]
 startup_timeout_sec = 600
 tool_timeout_sec = 600
 ```
@@ -95,13 +103,13 @@ tool_timeout_sec = 600
 | `JBMCP_CACHE` | `cachePath` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
 | `JBMCP_DEFAULT_PROJECT` | `defaultProject` | — | CWD 未知时的兜底项目路径 |
 | `JBMCP_CONNECT_TIMEOUT` | `connectTimeout` | `1.5` | HTTP 连接超时时间，单位秒 |
-| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
+| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`null`、`off` 或 `disabled` 可禁用 |
 | `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP 写入超时时间，单位秒 |
 | `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP 连接池超时时间，单位秒 |
 | `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
-| `JBMCP_PROBE_TIMEOUT` | `probeTimeout` | `10` | 单次路由探测（`get_repositories`）和 `tools/list` 的读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用，禁用后 `tools/list` 按 `JBMCP_READ_TIMEOUT` 处理 |
-| `JBMCP_PROBE_BUDGET` | `probeBudget` | `60` | 探测超时或失败时的重试总时长，单位秒；设为 `0`、`none`、`off` 或 `disabled` 则不限时长 |
-| `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
+| `JBMCP_PROBE_TIMEOUT` | `probeTimeout` | `10` | 单次路由探测（`get_repositories`）和 `tools/list` 的读取超时时间，单位秒；设为 `0`、`none`、`null`、`off` 或 `disabled` 可禁用，禁用后 `tools/list` 按 `JBMCP_READ_TIMEOUT` 处理 |
+| `JBMCP_PROBE_BUDGET` | `probeBudget` | `60` | 探测超时或失败时的重试总时长，单位秒；设为 `0`、`none`、`null`、`off` 或 `disabled` 则不限时长 |
+| `JBMCP_DEBUG` | `debug` | `false` | 设为任意非空值即开启 debug 日志 |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
 | `JBMCP_AUTO_DISCOVER_PORTS` | `autoDiscoverPorts` | `false` | 从已安装 IDE 的配置中读取要探测的端口，而不是扫描端口范围；见[端口自动发现](#端口自动发现) |
@@ -109,7 +117,7 @@ tool_timeout_sec = 600
 | `JBMCP_DENY_TOOLS` | `denyTools` | 无 | 路由器不对客户端开放的工具名，逗号分隔；见[工具排除](#工具排除) |
 | `JBMCP_AUTO_OPEN` | `autoOpen` | `false` | 为以前打开过、当前没打开的项目启动 IDE；需要在配置文件里写 `openCommands`；见[自动打开](#自动打开) |
 | `JBMCP_OPEN_TIMEOUT` | `openTimeout` | `150` | 等待启动后的 IDE 打开项目的秒数 |
-| `JBMCP_OPEN_SETTLE_SECONDS` | `openSettleSeconds` | `5` | IDE 打开项目之后，再让它加载项目的时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 则不等待 |
+| `JBMCP_OPEN_SETTLE_SECONDS` | `openSettleSeconds` | `5` | IDE 打开项目之后，再让它加载项目的时间，单位秒；设为 `0`、`none`、`null`、`off` 或 `disabled` 则不等待 |
 | `JBMCP_TOOLS_CACHE` | `toolsCachePath` | `~/.jetbrains-mcp-router/tools.json` | 保存最近一次工具列表的文件，供没有 IDE 在运行时使用；见[路由机制](#路由机制) |
 
 ## 配置文件
@@ -130,6 +138,19 @@ tool_timeout_sec = 600
 - **写错只告警、不中断**：未知键或无效值会记录一条 warning，该设置回落到默认值；整个文件不是合法的 JSON 对象时，文件被忽略。这些 warning 在启动时输出一次，写入 stderr 和日志文件。无效的**环境变量**仍会和以前一样让路由器启动失败。
 - **路径**按原样使用，不展开 `~`，与环境变量的行为一致。
 - **仅限配置文件**：`openCommands`（启动各 IDE 的命令）和 `ideForProject`（为项目指定 IDE）的值是对象，没有对应的环境变量；见[自动打开](#自动打开)。
+
+## 运行时文件
+
+路由器的文件保存在 `~/.jetbrains-mcp-router/` 目录下。每个路径都可以用对应的设置移动：
+
+| 文件 | 内容 | 设置 |
+|------|------|------|
+| `config.json` | 可选的配置文件，启动时读取一次 | `JBMCP_CONFIG` |
+| `cache.json` | 路由缓存：项目路径 → IDE URL | `JBMCP_CACHE` |
+| `cache.json.lock` | 路由缓存的锁文件 | — |
+| `tools.json` | 最近一次 IDE 给出的工具列表，供没有 IDE 运行时使用 | `JBMCP_TOOLS_CACHE` |
+| `tools.json.lock` | 工具列表的锁文件 | — |
+| `router.log` | 日志文件；stderr 保留 warning 和 error | `JBMCP_LOG_FILE` |
 
 ## 端口自动发现
 
@@ -225,7 +246,7 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 
 1. **首次调用某项目** — 并发探测所有候选端口，对每个响应的 IDE 调用 `get_repositories`，匹配归一化后的项目路径，结果写入缓存。
 2. **后续调用** — 优先查缓存。若缓存中的 IDE 明确答复已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
-3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。一个 IDE 都不响应时，用最近一次拿到的并集顶上，并按当前的 `denyTools` 过滤。客户端因此可以在任何 IDE 启动之前就开始工作：它能拿到工具列表，第一次调用就可以是启动 IDE 的那一次（见[自动打开](#自动打开)）。没有 IDE 响应、也没有保存过列表时，就拿不出任何 IDE 的工具：开启自动打开时，由路由器自己的 `open_project` 顶上（见[自动打开](#自动打开)）；关闭时，报「No JetBrains IDE found」。
+3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。并集与客户端上次拿到的列表不同时，路由器发出 `tools/list_changed` 通知；客户端是否重新拉取由客户端决定。一个 IDE 都不响应时，用最近一次拿到的并集顶上，并按当前的 `denyTools` 过滤。客户端因此可以在任何 IDE 启动之前就开始工作：它能拿到工具列表，第一次调用就可以是启动 IDE 的那一次（见[自动打开](#自动打开)）。没有 IDE 响应、也没有保存过列表时，就拿不出任何 IDE 的工具：开启自动打开时，由路由器自己的 `open_project` 顶上（见[自动打开](#自动打开)）；关闭时，报「No JetBrains IDE found」。
 4. **项目未打开** — 开启自动打开后，以前打开过的项目会被重新打开：路由器启动对应的 IDE，等它打开项目后转发调用。
 5. **工具结果** — IDE 返回的 `isError` 标志和 `structuredContent` 原样透传，IDE 侧的失败（工具不存在、`projectPath` 被拒绝）会以调用失败的形式到达 agent，而不是"成功 + 错误文本"。`text`、`image`、`resource` 内容块按原类型转发，其余类型整体包装为 JSON 文本块。
 
@@ -255,6 +276,31 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 
 最近一次的工具列表以同样的方式保存在 `~/.jetbrains-mcp-router/tools.json`（可用 `JBMCP_TOOLS_CACHE` 覆盖）：同样有锁文件，同样先写临时文件再改名换入。在运行的每个 IDE 都给出了自己的列表时，它整份写入，因为这是一份完整的列表而不是一条条路由，所以最后拿到列表的进程说了算。某个 IDE 在运行却没在时限内应答时，它可能有专属工具，所以缺了它的这份列表不会直接覆盖文件：而是在锁内并入文件当时的内容，各 IDE 这次给出的工具优先，其余保留。保存的是未过滤的并集，`denyTools` 在列表交出去时才应用，所以之后新排除的工具同样不会从保存的列表里透出去。文件不存在或损坏时视为没有列表。
 
+## 开发
+
+仓库布局：
+
+```text
+pyproject.toml             # 构建配置、入口与依赖
+src/jetbrains_mcp_router/  # 包本体：settings、ports、recent_projects、probe、
+                           # cache、transport、discover、autoopen、server、cli
+tests/                     # pytest 测试套件
+```
+
+运行测试：
+
+```sh
+uv run pytest
+```
+
+从仓库目录启动路由器，与[快速开始](#快速开始)相同：
+
+```sh
+uvx --from . jetbrains-mcp-router
+```
+
 ## 许可证
 
 [Apache License 2.0](LICENSE)
+
+基于 [sandynz/jetbrains-mcp-servers-router](https://github.com/sandynz/jetbrains-mcp-servers-router)（Apache-2.0）扩展而来，现以 `jetbrains-mcp-router` 独立维护。

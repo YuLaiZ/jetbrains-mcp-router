@@ -1,6 +1,6 @@
-# JetBrains MCP Servers Router
+# JetBrains MCP Router
 
-A single-file Python MCP server that routes tool calls to the correct JetBrains IDE based on the active project path.
+A Python MCP server that routes tool calls to the correct JetBrains IDE based on the active project path.
 
 > **简体中文**: [README_zh.md](README_zh.md)
 
@@ -29,6 +29,7 @@ The router uses its own HTTP client between the coding agent and the JetBrains I
 
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/) — for zero-install execution
+- [git](https://git-scm.com/) — to clone the repository, until the package is published to PyPI
 - JetBrains IDE 2025.2+ with the built-in MCP server enabled
 
 ## Enabling the JetBrains MCP Server
@@ -39,37 +40,44 @@ The server starts on an automatically chosen port beginning at 64342.
 
 ## Quick Start
 
-No installation, and no first run by hand: put the command below into your coding agent's MCP configuration and let the agent start the router. `uv` installs the dependencies the first time it does.
+No installation: clone the repository and let `uvx` build and run the router straight from it.
 
 ```sh
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+git clone https://github.com/YuLaiZ/jetbrains-mcp-router.git
+cd jetbrains-mcp-router
+uvx --from . jetbrains-mcp-router
 ```
 
-That first start is the slow one, as it downloads the dependencies. On a slow network it can outlast the agent's timeout for starting an MCP server. Then, and only then, run the command once yourself beforehand; all that does is to get the dependencies into `uv`'s cache. Run by hand, the router waits for MCP messages on stdin: end it with Ctrl+C.
+You do not have to run this by hand: put the command into your coding agent's MCP configuration (see [Registering with Your Coding Agent](#registering-with-your-coding-agent)) and let the agent start the router. The first start is the slow one, as `uv` resolves the dependencies and builds the package; the built wheel is cached, so later starts are quick. On a slow network that first start can outlast the agent's timeout for starting an MCP server. Then, and only then, run the command once yourself beforehand; all that does is to get the dependencies and the built package into `uv`'s cache. Run by hand, the router waits for MCP messages on stdin: end it with Ctrl+C.
+
+Once the package has been published to PyPI, `uvx jetbrains-mcp-router` will be all it takes — no clone needed. It is not published yet, so the form above is the one that works today.
 
 ### Without a Network
 
 Once the router has been started online, `--offline` keeps later starts from needing the network at all:
 
 ```sh
-uv run --offline /path/to/jetbrains-mcp-servers-router/router.py
+uvx --offline --from . jetbrains-mcp-router
 ```
 
-It is not the default, and it depends on that first start: where the dependencies are not in `uv`'s cache yet, or no longer are, the router does not start with it.
+It is not the default, and it depends on that first start: where the dependencies and the built package are not in `uv`'s cache yet, or no longer are, the router does not start with it.
 
 ## Registering with Your Coding Agent
 
-Use your coding agent's built-in `/mcp add` command (or equivalent) to register the router as a **stdio** MCP server. The command to provide is:
+Use your coding agent's built-in `/mcp add` command (or equivalent) to register the router as a **stdio** MCP server. The command to provide is `uvx`, with `--from`, the path of the cloned repository, and `jetbrains-mcp-router` as its arguments:
 
-```
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+```json
+{
+  "command": "uvx",
+  "args": ["--from", "/path/to/jetbrains-mcp-router", "jetbrains-mcp-router"]
+}
 ```
 
-That is all: the command goes straight into the agent's configuration, and nothing has to be run before it. The first time the agent starts the router, `uv` fetches the dependencies (see [Quick Start](#quick-start) for a slow network).
+`/path/to/jetbrains-mcp-router` stands for the directory the repository was cloned into. That is all: the configuration goes straight into the agent, and nothing has to be run before it. The first time the agent starts the router, `uv` fetches the dependencies and builds the package (see [Quick Start](#quick-start) for a slow network).
 
 Refer to your coding agent's documentation for the exact `/mcp add` syntax.
 
-If you start another JetBrains IDE during development, or an IDE restart changes its MCP port, run `/mcp reload` (or the equivalent operation in your coding agent) to refresh the MCP tool list.
+The router announces a changed tool list itself with the standard `tools/list_changed` notification — after an Auto-Open start brought an IDE with tools of its own, for instance. Whether the client fetches the list again is up to the client. Where it does not, or where an IDE restart has changed its MCP port, run `/mcp reload` (or the equivalent operation in your coding agent) to refresh the MCP tool list.
 
 ### Codex
 
@@ -77,8 +85,8 @@ Add the router to `~/.codex/config.toml` as a stdio MCP server:
 
 ```toml
 [mcp_servers.jetbrains-mcp]
-command = "uv"
-args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+command = "uvx"
+args = ["--from", "/path/to/jetbrains-mcp-router", "jetbrains-mcp-router"]
 startup_timeout_sec = 600
 tool_timeout_sec = 600
 ```
@@ -95,13 +103,13 @@ tool_timeout_sec = 600
 | `JBMCP_CACHE` | `cachePath` | `~/.jetbrains-mcp-router/cache.json` | Route cache file path |
 | `JBMCP_DEFAULT_PROJECT` | `defaultProject` | — | Fallback project path when CWD is unknown |
 | `JBMCP_CONNECT_TIMEOUT` | `connectTimeout` | `1.5` | HTTP connect timeout in seconds |
-| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `off`, or `disabled` to disable |
+| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `null`, `off`, or `disabled` to disable |
 | `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP write timeout in seconds |
 | `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP connection-pool timeout in seconds |
 | `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |
-| `JBMCP_PROBE_TIMEOUT` | `probeTimeout` | `10` | Read timeout in seconds for a single routing probe (`get_repositories`) and for `tools/list`; set to `0`, `none`, `off`, or `disabled` to disable, in which case `tools/list` goes by `JBMCP_READ_TIMEOUT` |
-| `JBMCP_PROBE_BUDGET` | `probeBudget` | `60` | Seconds to keep retrying probes that time out or fail; set to `0`, `none`, `off`, or `disabled` to retry without limit |
-| `JBMCP_DEBUG` | `debug` | `false` | Set to `1` to enable debug logging |
+| `JBMCP_PROBE_TIMEOUT` | `probeTimeout` | `10` | Read timeout in seconds for a single routing probe (`get_repositories`) and for `tools/list`; set to `0`, `none`, `null`, `off`, or `disabled` to disable, in which case `tools/list` goes by `JBMCP_READ_TIMEOUT` |
+| `JBMCP_PROBE_BUDGET` | `probeBudget` | `60` | Seconds to keep retrying probes that time out or fail; set to `0`, `none`, `null`, `off`, or `disabled` to retry without limit |
+| `JBMCP_DEBUG` | `debug` | `false` | Any non-empty value enables debug logging |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | Log file path (logs go to stderr **and** the file); set to an empty string to disable file logging |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | Config file path |
 | `JBMCP_AUTO_DISCOVER_PORTS` | `autoDiscoverPorts` | `false` | Read the ports to probe from the installed IDEs' configuration instead of scanning the port range; see [Port Auto-Discovery](#port-auto-discovery) |
@@ -109,7 +117,7 @@ tool_timeout_sec = 600
 | `JBMCP_DENY_TOOLS` | `denyTools` | none | Tool names the router keeps from the client, comma-separated; see [Excluded Tools](#excluded-tools) |
 | `JBMCP_AUTO_OPEN` | `autoOpen` | `false` | Start an IDE for a project that it opened before but does not have open now; needs `openCommands` in the config file; see [Auto-Open](#auto-open) |
 | `JBMCP_OPEN_TIMEOUT` | `openTimeout` | `150` | Seconds to wait for a started IDE to open the project |
-| `JBMCP_OPEN_SETTLE_SECONDS` | `openSettleSeconds` | `5` | Extra seconds to let a started IDE load the project after it opened it; set to `0`, `none`, `off`, or `disabled` to not wait |
+| `JBMCP_OPEN_SETTLE_SECONDS` | `openSettleSeconds` | `5` | Extra seconds to let a started IDE load the project after it opened it; set to `0`, `none`, `null`, `off`, or `disabled` to not wait |
 | `JBMCP_TOOLS_CACHE` | `toolsCachePath` | `~/.jetbrains-mcp-router/tools.json` | File that keeps the last tool list, for when no IDE is running; see [How Routing Works](#how-routing-works) |
 
 ## Config File
@@ -130,6 +138,19 @@ The same settings can be given in a JSON file, so they live with the router inst
 - **Mistakes are reported, not fatal**: an unknown key or an invalid value is logged as a warning and that setting falls back to its default; a file that is not a valid JSON object is ignored altogether. The warnings are written once at startup, to stderr and to the log file. An invalid *environment variable* still stops the router, as before.
 - **Paths** are used as given: `~` is not expanded, same as with the environment variables.
 - **File only**: `openCommands`, the commands that start the IDEs, and `ideForProject`, which chooses the IDE for a project, hold objects. There is no environment variable for them; see [Auto-Open](#auto-open).
+
+## Runtime Files
+
+The router keeps its files in `~/.jetbrains-mcp-router/`. Each path can be moved by its setting:
+
+| File | What it is | Setting |
+|------|------------|---------|
+| `config.json` | Optional config file, read once at startup | `JBMCP_CONFIG` |
+| `cache.json` | Route cache: project path → IDE URL | `JBMCP_CACHE` |
+| `cache.json.lock` | Lock file guarding the route cache | — |
+| `tools.json` | The last tool list an IDE gave, for when no IDE is running | `JBMCP_TOOLS_CACHE` |
+| `tools.json.lock` | Lock file guarding the tool list | — |
+| `router.log` | Log file; stderr keeps warnings and errors | `JBMCP_LOG_FILE` |
 
 ## Port Auto-Discovery
 
@@ -225,7 +246,7 @@ If a future JetBrains tool adds a `timeout` argument with unclear units or seman
 
 1. **First call for a project** — the router probes all candidate ports concurrently, calls `get_repositories` on each responding IDE, and matches the normalized project path. The result is written to the cache.
 2. **Subsequent calls** — the cache is checked first. If the cached IDE answers that it no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
-3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project. When not one IDE responds, the union from the last time one did stands in, filtered by the current `denyTools`. That is what lets a client start before any IDE is running: it gets a tool list, and its first call can be the one that starts an IDE (see [Auto-Open](#auto-open)). With no IDE responding and no kept list there is nothing to offer from the IDEs: with Auto-Open on, the router's own `open_project` stands in (see [Auto-Open](#auto-open)); with it off, the error is "No JetBrains IDE found".
+3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project. When the union differs from the list the client last got, the router sends a `tools/list_changed` notification; whether the client fetches the list again is up to it. When not one IDE responds, the union from the last time one did stands in, filtered by the current `denyTools`. That is what lets a client start before any IDE is running: it gets a tool list, and its first call can be the one that starts an IDE (see [Auto-Open](#auto-open)). With no IDE responding and no kept list there is nothing to offer from the IDEs: with Auto-Open on, the router's own `open_project` stands in (see [Auto-Open](#auto-open)); with it off, the error is "No JetBrains IDE found".
 4. **Project not open** — with Auto-Open on, a project that an IDE opened before is opened again by starting that IDE, and the call is forwarded once the IDE has it.
 5. **Tool results** — the IDE's `isError` flag and `structuredContent` are passed through unchanged, so an IDE-side failure (unknown tool, rejected `projectPath`) reaches the agent as a failed call instead of "success + error text". `text`, `image` and `resource` content blocks are forwarded as typed content; anything else is wrapped as a JSON text block.
 
@@ -255,6 +276,31 @@ Several coding agents can run the router at the same time, one process each, and
 
 The last tool list is kept the same way, in `~/.jetbrains-mcp-router/tools.json` (override with `JBMCP_TOOLS_CACHE`): under the same kind of lock file, written to a temporary file and renamed into place. When every IDE that is there gave its list, it is written whole, as it is one complete list rather than a route at a time, so the last process to get one wins. An IDE that is there but did not answer in time may hold tools of its own, so a list taken without it is not written over the file: under the lock it is merged into what the file holds at that moment, the tools the IDEs gave now winning and every other kept. What is kept is the unfiltered union, and `denyTools` is applied when the list is given out, so a tool denied later is left out of the kept list as well. A missing or damaged file counts as no list.
 
+## Development
+
+The repository layout:
+
+```text
+pyproject.toml             # build configuration, entry point, and dependencies
+src/jetbrains_mcp_router/  # the package: settings, ports, recent_projects, probe,
+                           # cache, transport, discover, autoopen, server, cli
+tests/                     # the pytest suite
+```
+
+Run the tests:
+
+```sh
+uv run pytest
+```
+
+Start the router from the repository, as [Quick Start](#quick-start) does:
+
+```sh
+uvx --from . jetbrains-mcp-router
+```
+
 ## License
 
 [Apache License 2.0](LICENSE)
+
+Based on [sandynz/jetbrains-mcp-servers-router](https://github.com/sandynz/jetbrains-mcp-servers-router) (Apache-2.0), extended and maintained independently as `jetbrains-mcp-router`.
