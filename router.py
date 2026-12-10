@@ -79,7 +79,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,45 @@ log = logging.getLogger(__name__)
 _TIMEOUT_UNSET = object()
 _RUNTIME_DIR = Path.home() / ".jetbrains-mcp-router"
 _CONFIG_PATH = Path(os.environ.get("JBMCP_CONFIG") or _RUNTIME_DIR / "config.json")
+
+# Every configurable value lives in one object, so that reading one is always the
+# same qualified name and _apply_settings() updates the fields of this instance in
+# place. The defaults are the built-in ones; importing this module then applies the
+# environment variables on top of them, which is the environment-only behaviour.
+
+@dataclass
+class Settings:
+    """The router's settings, holding the built-in defaults until they are resolved."""
+
+    port_start: int = 64342
+    port_count: int = 10
+    # Whether the port range was configured rather than defaulted; see _apply_settings().
+    port_range_explicit: bool = False
+    host: str = "127.0.0.1"
+    cache_path: Path = _RUNTIME_DIR / "cache.json"
+    default_project: str = ""
+    connect_timeout_seconds: float = 1.5
+    read_timeout_seconds: float | None = 60.0
+    write_timeout_seconds: float = 10.0
+    pool_timeout_seconds: float = 5.0
+    timeout_grace_seconds: float = 5.0
+    probe_timeout_seconds: float | None = 10.0
+    probe_budget_seconds: float | None = 60.0
+    # An empty log file means "no file logging"; the default sits next to the cache file.
+    log_file: str = str(_RUNTIME_DIR / "router.log")
+    debug: bool = False
+    auto_discover_ports: bool = False
+    jetbrains_config_dir: str = ""
+    deny_tools: frozenset[str] = field(default_factory=frozenset)
+    auto_open: bool = False
+    open_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    ide_for_project: dict[str, str] = field(default_factory=dict)
+    open_timeout_seconds: float = 150.0
+    open_settle_seconds: float | None = 5.0
+    tools_cache_path: Path = _RUNTIME_DIR / "tools.json"
+
+
+settings = Settings()
 
 
 # Validators for the values a setting may take, as Python values. The config file is
@@ -311,17 +350,10 @@ def _setting(
 
 
 def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[str]:
-    """Resolve every setting and store it in its module attribute.
+    """Resolve every setting and store it in the fields of the settings object.
 
     Returns the config keys that were looked up, so that unknown ones can be reported.
     """
-    global _PORT_START, _PORT_COUNT, _HOST, _CACHE_PATH, _DEFAULT_PROJECT, _DEBUG
-    global _CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS, _WRITE_TIMEOUT_SECONDS
-    global _POOL_TIMEOUT_SECONDS, _TIMEOUT_GRACE_SECONDS, _LOG_FILE, _DENY_TOOLS
-    global _PROBE_TIMEOUT_SECONDS, _PROBE_BUDGET_SECONDS
-    global _AUTO_DISCOVER_PORTS, _JETBRAINS_CONFIG_DIR, _PORT_RANGE_EXPLICIT
-    global _AUTO_OPEN, _OPEN_COMMANDS, _IDE_FOR_PROJECT
-    global _OPEN_TIMEOUT_SECONDS, _OPEN_SETTLE_SECONDS, _TOOLS_CACHE_PATH
 
     looked_up: set[str] = set()
     rejected: set[str] = set()  # config keys whose file value was not usable
@@ -335,88 +367,88 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
         return value
 
     # Ports and host: here an empty environment variable is a value, as it always was.
-    _PORT_START = take(
+    settings.port_start = take(
         "JBMCP_PORT_START", "portStart", 64342, _to_int, empty_means_unset=False
     )
-    _PORT_COUNT = take(
+    settings.port_count = take(
         "JBMCP_PORT_COUNT", "portCount", 10, _to_positive_int, empty_means_unset=False
     )
     # Whether the port range was configured rather than defaulted; an explicit range
     # means the user wants exactly those ports, so auto-discovery steps aside. A value
     # the file got wrong does not count: it was rejected, and the default is in force.
-    _PORT_RANGE_EXPLICIT = bool(
+    settings.port_range_explicit = bool(
         os.environ.get("JBMCP_PORT_START")
         or os.environ.get("JBMCP_PORT_COUNT")
         or {"portStart", "portCount"} & (file_settings.keys() - rejected)
     )
-    _HOST = take("JBMCP_HOST", "host", "127.0.0.1", empty_means_unset=False)
-    _CACHE_PATH = take(
+    settings.host = take("JBMCP_HOST", "host", "127.0.0.1", empty_means_unset=False)
+    settings.cache_path = take(
         "JBMCP_CACHE",
         "cachePath",
         str(_RUNTIME_DIR / "cache.json"),
         _to_path,
         empty_means_unset=False,
     )
-    _DEFAULT_PROJECT = take("JBMCP_DEFAULT_PROJECT", "defaultProject", "")
+    settings.default_project = take("JBMCP_DEFAULT_PROJECT", "defaultProject", "")
 
     # Timeouts in seconds; the optional ones may also be off (none in the env, null in
     # the file).
-    _CONNECT_TIMEOUT_SECONDS = take(
+    settings.connect_timeout_seconds = take(
         "JBMCP_CONNECT_TIMEOUT", "connectTimeout", 1.5, _to_positive_float
     )
-    _READ_TIMEOUT_SECONDS = take(
+    settings.read_timeout_seconds = take(
         "JBMCP_READ_TIMEOUT", "readTimeout", 60.0, _to_optional_float
     )
-    _WRITE_TIMEOUT_SECONDS = take(
+    settings.write_timeout_seconds = take(
         "JBMCP_WRITE_TIMEOUT", "writeTimeout", 10.0, _to_positive_float
     )
-    _POOL_TIMEOUT_SECONDS = take(
+    settings.pool_timeout_seconds = take(
         "JBMCP_POOL_TIMEOUT", "poolTimeout", 5.0, _to_positive_float
     )
-    _TIMEOUT_GRACE_SECONDS = take(
+    settings.timeout_grace_seconds = take(
         "JBMCP_TIMEOUT_GRACE", "timeoutGrace", 5.0, _to_timeout_grace
     )
-    _PROBE_TIMEOUT_SECONDS = take(
+    settings.probe_timeout_seconds = take(
         "JBMCP_PROBE_TIMEOUT", "probeTimeout", 10.0, _to_optional_float
     )
-    _PROBE_BUDGET_SECONDS = take(
+    settings.probe_budget_seconds = take(
         "JBMCP_PROBE_BUDGET", "probeBudget", 60.0, _to_optional_float
     )
 
     # Logging. An empty log file means "no file logging", so empty is a real value. The
-    # default sits next to the cache file, which is why this comes after _CACHE_PATH.
-    _LOG_FILE = take(
+    # default sits next to the cache file, which is why this comes after settings.cache_path.
+    settings.log_file = take(
         "JBMCP_LOG_FILE",
         "logFile",
-        str(_CACHE_PATH.parent / "router.log"),
+        str(settings.cache_path.parent / "router.log"),
         empty_means_unset=False,
     )
-    _DEBUG = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
+    settings.debug = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
 
     # Port auto-discovery, see _candidate_ports(). Unlike JBMCP_DEBUG it is a real
     # switch: 0, false, no and off turn it off, also where the file has it on.
-    _AUTO_DISCOVER_PORTS = take(
+    settings.auto_discover_ports = take(
         "JBMCP_AUTO_DISCOVER_PORTS", "autoDiscoverPorts", False, _to_bool
     )
-    _JETBRAINS_CONFIG_DIR = take("JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "")
+    settings.jetbrains_config_dir = take("JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "")
 
     # Tools kept from the client; nothing is kept back unless this is set.
-    _DENY_TOOLS = take("JBMCP_DENY_TOOLS", "denyTools", [], _to_tool_names)
+    settings.deny_tools = take("JBMCP_DENY_TOOLS", "denyTools", [], _to_tool_names)
 
     # Opening a project that no IDE has open, see _open_if_possible(). Off by default,
     # and it stays off in effect until openCommands says how to start an IDE. Like
     # autoDiscoverPorts, and unlike JBMCP_DEBUG, 0, false, no and off turn it off.
-    _AUTO_OPEN = take("JBMCP_AUTO_OPEN", "autoOpen", False, _to_bool)
-    _OPEN_COMMANDS = take(None, "openCommands", {}, _to_open_commands)
-    _IDE_FOR_PROJECT = take(None, "ideForProject", {}, _to_ide_for_project)
-    _OPEN_TIMEOUT_SECONDS = take(
+    settings.auto_open = take("JBMCP_AUTO_OPEN", "autoOpen", False, _to_bool)
+    settings.open_commands = take(None, "openCommands", {}, _to_open_commands)
+    settings.ide_for_project = take(None, "ideForProject", {}, _to_ide_for_project)
+    settings.open_timeout_seconds = take(
         "JBMCP_OPEN_TIMEOUT", "openTimeout", 150.0, _to_positive_float
     )
-    _OPEN_SETTLE_SECONDS = take(
+    settings.open_settle_seconds = take(
         "JBMCP_OPEN_SETTLE_SECONDS", "openSettleSeconds", 5.0, _to_optional_float
     )
     # The last tool list an IDE gave, for when no IDE is running at all.
-    _TOOLS_CACHE_PATH = take(
+    settings.tools_cache_path = take(
         "JBMCP_TOOLS_CACHE", "toolsCachePath", str(_RUNTIME_DIR / "tools.json"), _to_path
     )
     return looked_up
@@ -550,7 +582,7 @@ def _port_number(raw: str | None) -> int | None:
 
 def _jetbrains_config_root() -> Path:
     """The directory the IDEs keep their configuration in: the configured, else the default."""
-    return Path(_JETBRAINS_CONFIG_DIR or _default_jetbrains_config_dir())
+    return Path(settings.jetbrains_config_dir or _default_jetbrains_config_dir())
 
 
 def _mcp_server_switched_off(installed: list[tuple[tuple[int, ...], Path]]) -> bool:
@@ -620,9 +652,9 @@ def _candidate_ports() -> list[int]:
     moved to another port is found without restarting the router. A port range that was
     configured explicitly is honoured as it is and switches auto-discovery off.
     """
-    if _AUTO_DISCOVER_PORTS and not _PORT_RANGE_EXPLICIT:
+    if settings.auto_discover_ports and not settings.port_range_explicit:
         return _discover_ports()
-    return list(range(_PORT_START, _PORT_START + _PORT_COUNT))
+    return list(range(settings.port_start, settings.port_start + settings.port_count))
 
 
 def _scanned_ports_description(ports: list[int] | None = None) -> str:
@@ -740,7 +772,7 @@ def _recent_projects_for(project: Path) -> list[_RecentProject]:
 
 
 def _stream_url(port: int) -> str:
-    return f"http://{_HOST}:{port}/stream"
+    return f"http://{settings.host}:{port}/stream"
 
 
 # ── Probe outcome ─────────────────────────────────────────────────────────────
@@ -826,9 +858,9 @@ def _classify_probe_failure(
 
 
 def _probe_budget_label() -> str:
-    if _PROBE_BUDGET_SECONDS is None:
+    if settings.probe_budget_seconds is None:
         return "the probe budget"
-    return f"{_PROBE_BUDGET_SECONDS:g}s"
+    return f"{settings.probe_budget_seconds:g}s"
 
 
 # ── Path normalisation ────────────────────────────────────────────────────────
@@ -852,7 +884,7 @@ def _lock_path_for(path: Path) -> Path:
 
 
 def _lock_path() -> Path:
-    return _lock_path_for(_CACHE_PATH)
+    return _lock_path_for(settings.cache_path)
 
 
 @contextmanager
@@ -895,11 +927,11 @@ def _read_cache_file() -> dict[str, str]:
     discovered again when it is next needed.
     """
     try:
-        data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+        data = json.loads(settings.cache_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        log.warning("Cache file %s is unreadable (%s); starting it afresh", _CACHE_PATH, exc)
+        log.warning("Cache file %s is unreadable (%s); starting it afresh", settings.cache_path, exc)
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -939,15 +971,15 @@ def _write_json_atomically(path: Path, data: Any) -> None:
 
 def _write_cache_file(routes: dict[str, str]) -> None:
     """Replace the cache file with ``routes``; see :func:`_write_json_atomically`."""
-    _write_json_atomically(_CACHE_PATH, routes)
+    _write_json_atomically(settings.cache_path, routes)
 
 
 def _load_cache() -> None:
-    if not _CACHE_PATH.exists():
+    if not settings.cache_path.exists():
         return
     routes = _read_cache_file()
     _route_cache.update(routes)
-    log.info("Loaded %d route(s) from %s", len(routes), _CACHE_PATH)
+    log.info("Loaded %d route(s) from %s", len(routes), settings.cache_path)
 
 
 def _store_route(project_path: str, url: str | None) -> None:
@@ -1010,7 +1042,7 @@ def _store_tools_cache(
     through :func:`asyncio.to_thread`.
     """
     try:
-        with _exclusive_lock(_lock_path_for(_TOOLS_CACHE_PATH)):
+        with _exclusive_lock(_lock_path_for(settings.tools_cache_path)):
             if not complete:
                 kept = _read_tools_cache()
                 kept.update(tools)
@@ -1023,9 +1055,9 @@ def _store_tools_cache(
                     for tool in tools.values()
                 ]
             }
-            _write_json_atomically(_TOOLS_CACHE_PATH, data)
+            _write_json_atomically(settings.tools_cache_path, data)
     except Exception as exc:
-        log.warning("Could not keep the tool list in %s: %s", _TOOLS_CACHE_PATH, exc)
+        log.warning("Could not keep the tool list in %s: %s", settings.tools_cache_path, exc)
     return tools
 
 
@@ -1036,14 +1068,14 @@ def _read_tools_cache() -> dict[str, types.Tool]:
     as a tool: the list only stands in until an IDE answers again.
     """
     try:
-        data = json.loads(_TOOLS_CACHE_PATH.read_text(encoding="utf-8"))
+        data = json.loads(settings.tools_cache_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        log.warning("Tools cache %s is unreadable (%s); ignoring it", _TOOLS_CACHE_PATH, exc)
+        log.warning("Tools cache %s is unreadable (%s); ignoring it", settings.tools_cache_path, exc)
         return {}
     if not isinstance(data, dict) or not isinstance(data.get("tools"), list):
-        log.warning("Tools cache %s does not hold a tool list; ignoring it", _TOOLS_CACHE_PATH)
+        log.warning("Tools cache %s does not hold a tool list; ignoring it", settings.tools_cache_path)
         return {}
 
     tools: dict[str, types.Tool] = {}
@@ -1051,7 +1083,7 @@ def _read_tools_cache() -> dict[str, types.Tool]:
         try:
             tool = types.Tool.model_validate(item)
         except Exception:  # pydantic's ValidationError; pydantic is mcp's dependency
-            log.warning("Ignoring a tool in the tools cache %s that does not read as one", _TOOLS_CACHE_PATH)
+            log.warning("Ignoring a tool in the tools cache %s that does not read as one", settings.tools_cache_path)
             continue
         if tool.name not in tools:
             tools[tool.name] = tool
@@ -1066,7 +1098,7 @@ def _load_tools_cache() -> dict[str, types.Tool]:
         # the router's read timeout once its schema has been classified.
         _remember_tool_timeout_semantics(name, tool.inputSchema)
     if tools:
-        log.info("No IDE answered; using %d tool(s) kept in %s", len(tools), _TOOLS_CACHE_PATH)
+        log.info("No IDE answered; using %d tool(s) kept in %s", len(tools), settings.tools_cache_path)
     return tools
 
 
@@ -1112,13 +1144,13 @@ def _build_headers(url: str) -> dict[str, str]:
 
 def _timeout(read_timeout: float | None | object = _TIMEOUT_UNSET) -> httpx.Timeout:
     resolved_read_timeout = (
-        _READ_TIMEOUT_SECONDS if read_timeout is _TIMEOUT_UNSET else read_timeout
+        settings.read_timeout_seconds if read_timeout is _TIMEOUT_UNSET else read_timeout
     )
     return httpx.Timeout(
-        connect=_CONNECT_TIMEOUT_SECONDS,
+        connect=settings.connect_timeout_seconds,
         read=resolved_read_timeout,
-        write=_WRITE_TIMEOUT_SECONDS,
-        pool=_POOL_TIMEOUT_SECONDS,
+        write=settings.write_timeout_seconds,
+        pool=settings.pool_timeout_seconds,
     )
 
 
@@ -1185,7 +1217,7 @@ def _resolve_tool_read_timeout(name: str, args: dict[str, Any]) -> float | None 
     tool_timeout = _milliseconds_to_seconds(args["timeout"], "timeout")
     if tool_timeout is None:
         return None
-    return tool_timeout + _TIMEOUT_GRACE_SECONDS
+    return tool_timeout + settings.timeout_grace_seconds
 
 
 def _tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -1520,9 +1552,9 @@ async def _project_matches_at(
 
 
 def _probe_deadline() -> float | None:
-    if _PROBE_BUDGET_SECONDS is None:
+    if settings.probe_budget_seconds is None:
         return None
-    return time.monotonic() + _PROBE_BUDGET_SECONDS
+    return time.monotonic() + settings.probe_budget_seconds
 
 
 async def _probe_project(
@@ -1563,7 +1595,7 @@ async def _probe_project(
         if stop is not None and stop.is_set():
             log.debug("Skipping probe at %s: another IDE already matched", url)
             return ProbeResult.INDETERMINATE
-        attempt_timeout = _PROBE_TIMEOUT_SECONDS
+        attempt_timeout = settings.probe_timeout_seconds
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None:
             if remaining <= 0:
@@ -1660,7 +1692,7 @@ class IdeOpenError(RuntimeError):
 def _configured_ide(project_root: Path) -> str | None:
     """The IDE that ``ideForProject`` names for ``project_root``, if it names one."""
     normalized = _norm(str(project_root))
-    for project, product in _IDE_FOR_PROJECT.items():
+    for project, product in settings.ide_for_project.items():
         if _norm(project) == normalized:
             return product
     return None
@@ -1670,7 +1702,7 @@ async def _ide_reachable(product: str) -> bool:
     """Whether the MCP server of IDE ``product`` answers on one of its ports."""
     for port in _ports_of_ide(product):
         try:
-            await _initialize(_stream_url(port), read_timeout=_PROBE_TIMEOUT_SECONDS)
+            await _initialize(_stream_url(port), read_timeout=settings.probe_timeout_seconds)
         except Exception:
             continue
         return True
@@ -1736,7 +1768,7 @@ def _launch_command(product: str, project_root: Path) -> list[str]:
     ``{project}``, and otherwise goes last, which is what ``open … --args <directory>``
     on macOS and a bare executable elsewhere expect.
     """
-    command = _OPEN_COMMANDS[product]
+    command = settings.open_commands[product]
     if "{project}" in command:
         return [str(project_root) if arg == "{project}" else arg for arg in command]
     return [*command, str(project_root)]
@@ -1785,7 +1817,7 @@ async def _wait_for_project(product: str, project_root: Path) -> str:
     Raises :class:`IdeOpenError` when the timeout runs out.
     """
     normalized = _norm(str(project_root))
-    deadline = time.monotonic() + _OPEN_TIMEOUT_SECONDS
+    deadline = time.monotonic() + settings.open_timeout_seconds
     ports = _ports_of_ide(product)
     reread_at = time.monotonic() + _OPEN_PORT_REREAD_SECONDS
     while True:
@@ -1794,8 +1826,8 @@ async def _wait_for_project(product: str, project_root: Path) -> str:
             if remaining <= 0:
                 break
             attempt_timeout = remaining
-            if _PROBE_TIMEOUT_SECONDS is not None:
-                attempt_timeout = min(_PROBE_TIMEOUT_SECONDS, remaining)
+            if settings.probe_timeout_seconds is not None:
+                attempt_timeout = min(settings.probe_timeout_seconds, remaining)
             url = _stream_url(port)
             state = await _project_matches_at(url, normalized, read_timeout=attempt_timeout)
             if state is ProbeResult.MATCHED:
@@ -1804,7 +1836,7 @@ async def _wait_for_project(product: str, project_root: Path) -> str:
         if time.monotonic() >= deadline:
             raise IdeOpenError(
                 f"{product} was started to open {project_root} but did not have it open "
-                f"within {_OPEN_TIMEOUT_SECONDS:g}s. The IDE may be showing a dialog, "
+                f"within {settings.open_timeout_seconds:g}s. The IDE may be showing a dialog, "
                 "for example asking whether to trust the project, or its MCP server "
                 "may not be enabled. Look at the IDE, then retry the call."
             )
@@ -1825,12 +1857,12 @@ async def _start_and_wait(product: str, project_root: Path) -> str:
     except OSError as exc:
         raise IdeOpenError(f"Starting {product} to open {project_root} failed: {exc}") from exc
     url = await _wait_for_project(product, project_root)
-    if _OPEN_SETTLE_SECONDS:
+    if settings.open_settle_seconds:
         log.info(
             "Giving %s %gs to load the project before the first call",
-            product, _OPEN_SETTLE_SECONDS,
+            product, settings.open_settle_seconds,
         )
-        await asyncio.sleep(_OPEN_SETTLE_SECONDS)
+        await asyncio.sleep(settings.open_settle_seconds)
     return url
 
 
@@ -1868,7 +1900,7 @@ async def _open_if_possible(recent: list[_RecentProject]) -> tuple[str | None, s
     opened, even when that path lies inside it. Returns the IDE's URL and name, or
     ``(None, None)`` when ``autoOpen`` is off or no IDE knows the project.
     """
-    if not _AUTO_OPEN or not recent:
+    if not settings.auto_open or not recent:
         return None, None
     root = recent[0].path
     product = await _choose_ide(recent, root)
@@ -1884,7 +1916,7 @@ async def _open_if_possible(recent: list[_RecentProject]) -> tuple[str | None, s
             "server is switched off in its settings, so the router could not route to "
             "it. Enable the server in that IDE, or open the project in another one."
         )
-    if product not in _OPEN_COMMANDS:
+    if product not in settings.open_commands:
         raise RuntimeError(
             f"{product}, which opened {root} before, was not started: openCommands has "
             "no command for it. Add one in the config file, or name another IDE for "
@@ -1904,7 +1936,7 @@ def _no_ide_error(project_path: str, recent: list[_RecentProject]) -> RuntimeErr
         f"{_scanned_ports_description()} "
         "Is the IDE running with its built-in MCP server enabled?"
     )
-    if recent and not _AUTO_OPEN:
+    if recent and not settings.auto_open:
         last = max(recent, key=lambda candidate: candidate.activated).product
         message += f" The IDEs' recent project lists show it was last opened in {last}."
     return RuntimeError(message)
@@ -2022,7 +2054,7 @@ async def handle_list_tools() -> list[types.Tool]:
     offering_stand_in = False  # the router's own open_project is what is offered
     # Sent to every candidate port, dead or alive, so it waits no longer than a probe.
     list_read_timeout: float | None | object = (
-        _TIMEOUT_UNSET if _PROBE_TIMEOUT_SECONDS is None else _PROBE_TIMEOUT_SECONDS
+        _TIMEOUT_UNSET if settings.probe_timeout_seconds is None else settings.probe_timeout_seconds
     )
 
     async def _fetch_from(port: int) -> tuple[list[dict], bool]:
@@ -2081,7 +2113,7 @@ async def handle_list_tools() -> list[types.Tool]:
     else:
         seen = _load_tools_cache()
     if not seen:
-        if not _AUTO_OPEN:
+        if not settings.auto_open:
             raise RuntimeError(
                 f"No JetBrains IDE found. {_scanned_ports_description(ports)} "
                 "Start an IDE with MCP server enabled."
@@ -2093,7 +2125,7 @@ async def handle_list_tools() -> list[types.Tool]:
         seen = {_OPEN_PROJECT_TOOL.name: _OPEN_PROJECT_TOOL}
         offering_stand_in = True
     # denyTools is applied here, at the exit, so that it covers every source of the list.
-    tools = [tool for tool in seen.values() if tool.name not in _DENY_TOOLS]
+    tools = [tool for tool in seen.values() if tool.name not in settings.deny_tools]
     if len(tools) != len(seen):
         log.info("Left out %d tool(s) named by denyTools", len(seen) - len(tools))
     log.info("Returning %d tools (union of all responding IDEs)", len(tools))
@@ -2162,7 +2194,7 @@ async def _open_project_tool(arguments: dict[str, Any]) -> types.CallToolResult:
     the point of the call is that the IDE's tools take the place of this one.
     """
     # Resolve projectPath as for any tool: argument → setting → CWD.
-    project_path: str = arguments.get("projectPath") or _DEFAULT_PROJECT or os.getcwd()
+    project_path: str = arguments.get("projectPath") or settings.default_project or os.getcwd()
     resolved = str(Path(project_path).resolve())
     log.info("tool=%s (project: %s)", _OPEN_PROJECT_TOOL.name, resolved)
     _, opened_in = await _resolve_route(resolved)
@@ -2212,7 +2244,7 @@ async def handle_call_tool(
     arguments: dict[str, Any] | None,
 ) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
-    if name in _DENY_TOOLS:
+    if name in settings.deny_tools:
         # Refused before any routing, so that a denied tool neither reaches an IDE nor
         # makes the router probe for one. The router's own probes bypass this function.
         log.warning("Refusing to call %s: it is named in denyTools", name)
@@ -2225,7 +2257,7 @@ async def handle_call_tool(
     args = dict(arguments or {})
 
     # Resolve projectPath: arg → setting → CWD; always re-inject normalised absolute path
-    project_path: str = args.get("projectPath") or _DEFAULT_PROJECT or os.getcwd()
+    project_path: str = args.get("projectPath") or settings.default_project or os.getcwd()
     resolved = str(Path(project_path).resolve())
     args["projectPath"] = resolved
     read_timeout = _resolve_tool_read_timeout(name, args)
@@ -2320,13 +2352,13 @@ async def _run() -> None:
 
 def _make_log_handlers() -> list[logging.Handler]:
     # The two log settings are read here, not just at startup, so that they take effect
-    # whether they come from the config file (_DEBUG, _LOG_FILE) or the environment.
-    debug = os.environ.get("JBMCP_DEBUG") or _DEBUG
+    # whether they come from the config file (settings.debug, settings.log_file) or the environment.
+    debug = os.environ.get("JBMCP_DEBUG") or settings.debug
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setLevel(logging.DEBUG if debug else logging.WARNING)
     handlers: list[logging.Handler] = [stderr_handler]
 
-    log_file = os.environ.get("JBMCP_LOG_FILE", _LOG_FILE)
+    log_file = os.environ.get("JBMCP_LOG_FILE", settings.log_file)
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
