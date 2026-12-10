@@ -55,3 +55,12 @@ behaves exactly as if only environment variables existed. The file alone also ta
 ``openCommands``, the commands that start the IDEs, and ``ideForProject``, which choose
 the IDE for a project; both are objects, which an environment variable cannot hold.
 """
+
+import importlib.metadata
+
+try:
+    # Read once, at import time: every module that names a version takes it from here.
+    __version__ = importlib.metadata.version("jetbrains-mcp-router")
+except importlib.metadata.PackageNotFoundError:
+    # Running straight from the source tree with no distribution installed.
+    __version__ = "unknown"

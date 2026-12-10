@@ -9,10 +9,11 @@ import sys
 from pathlib import Path
 
 import httpx
-from mcp import types
 from mcp.server import NotificationOptions
+from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
+from . import server as server_module
 from . import transport
 from .cache import _load_cache
 from .server import server
@@ -22,12 +23,21 @@ from .transport import _timeout
 log = logging.getLogger("jetbrains-mcp-router")
 
 
-def _initialization_options() -> types.InitializationOptions:
+def _initialization_options() -> InitializationOptions:
     # tools_changed: the router announces a changed tool list itself, see
     # _announce_tools_if_changed(), so the client must be told it may get such notices.
     return server.create_initialization_options(
         notification_options=NotificationOptions(tools_changed=True)
     )
+
+
+async def _close() -> None:
+    # The order matters: announcements the router started in the background still
+    # send through the IDE HTTP client, so they are cancelled and waited out
+    # before the client closes. Closing the client first would leave every such
+    # task to fail inside its own error handling, silently dropping the notice.
+    await server_module._cancel_background()
+    await transport._http.aclose()
 
 
 async def _run() -> None:
@@ -37,7 +47,7 @@ async def _run() -> None:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(read_stream, write_stream, _initialization_options())
     finally:
-        await transport._http.aclose()
+        await _close()
 
 
 def _make_log_handlers() -> list[logging.Handler]:

@@ -10,11 +10,11 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
-from mcp import types
+from mcp import UrlElicitationRequiredError, types
 from mcp.server import Server
 from mcp.server.session import ServerSession
 
-from . import autoopen, transport
+from . import __version__, autoopen, transport
 from .cache import _load_tools_cache, _store_tools_cache
 from .ports import _candidate_ports, _scanned_ports_description
 from .probe import IdeHTTPError, ProbeResult, _classify_probe_failure, _log_http_failure
@@ -28,8 +28,6 @@ from .transport import (
 )
 
 log = logging.getLogger("jetbrains-mcp-router")
-
-server = Server("jetbrains-mcp-router")
 
 _listed_tools: frozenset[str] = frozenset()  # the tool names returned to the client last time
 _stand_in_listed = False  # the list given out last time was the router's own open_project
@@ -69,7 +67,6 @@ _OPEN_PROJECT_TOOL = types.Tool(
 )
 
 
-@server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
     """Return the union of tool lists from all responding IDEs.
 
@@ -128,7 +125,7 @@ async def handle_list_tools() -> list[types.Tool]:
     for tools, _ in fetched:
         for t in tools:
             tool = _tool_from_ide(t)
-            _remember_tool_timeout_semantics(tool.name, tool.inputSchema)
+            _remember_tool_timeout_semantics(tool.name, tool.input_schema)
             if tool.name not in seen:
                 seen[tool.name] = tool
     silent = sum(1 for _, short in fetched if short)  # ports with an IDE that gave nothing
@@ -139,7 +136,7 @@ async def handle_list_tools() -> list[types.Tool]:
         # event loop. What an IDE that stayed silent may have held is kept from the file.
         seen = await asyncio.to_thread(_store_tools_cache, seen, complete=not silent)
         for name in seen.keys() - collected:
-            _remember_tool_timeout_semantics(name, seen[name].inputSchema)
+            _remember_tool_timeout_semantics(name, seen[name].input_schema)
         if silent and len(seen) > len(collected):
             log.info(
                 "%d port(s) with an IDE gave no list; kept %d tool(s) from the file "
@@ -222,13 +219,18 @@ def _to_call_tool_result(result: dict[str, Any]) -> types.CallToolResult:
     )
 
 
-async def _open_project_tool(arguments: dict[str, Any]) -> types.CallToolResult:
+async def _open_project_tool(
+    arguments: dict[str, Any], session: ServerSession | None = None
+) -> types.CallToolResult:
     """Answer the router's own ``open_project``: get an IDE up for a project, tools and all.
 
     The project is routed for as any call is, which starts an IDE for it when none has
     it open and one opened it before. The tool list is then taken afresh, and where that
     changes it the client is asked to fetch it again, all before the answer returns:
     the point of the call is that the IDE's tools take the place of this one.
+
+    ``session`` is the client's session, as handed in for the call; without one there
+    is nobody to tell about the changed list.
     """
     # Resolve projectPath as for any tool: argument → setting → CWD.
     project_path: str = arguments.get("projectPath") or settings.default_project or os.getcwd()
@@ -240,10 +242,6 @@ async def _open_project_tool(arguments: dict[str, Any]) -> types.CallToolResult:
         # The project root is what was opened, where the path asked for lies inside it.
         recent = _recent_projects_for(Path(resolved))
         opened = str(recent[0].path) if recent else resolved
-    try:
-        session = server.request_context.session
-    except LookupError:
-        session = None  # not called while a request is being answered
     told = await _announce_tools_if_changed(session)
 
     if _stand_in_listed:
@@ -275,10 +273,10 @@ async def _open_project_tool(arguments: dict[str, Any]) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
 
 
-@server.call_tool()
 async def handle_call_tool(
     name: str,
     arguments: dict[str, Any] | None,
+    session: ServerSession | None = None,
 ) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
     if name in settings.deny_tools:
@@ -289,7 +287,7 @@ async def handle_call_tool(
     if name == _OPEN_PROJECT_TOOL.name and _stand_in_listed:
         # The tool the router offered because no IDE could be asked. It goes by the
         # list last given out, not by the name alone, which an IDE's tool may carry.
-        return await _open_project_tool(arguments or {})
+        return await _open_project_tool(arguments or {}, session=session)
 
     args = dict(arguments or {})
 
@@ -318,15 +316,53 @@ async def handle_call_tool(
                 ),
             )
         )
-        # In the background, so that the result is not held up for it. The session is
-        # taken here and handed over: the task must not depend on inheriting the
-        # request context of the call that started it.
-        try:
-            session = server.request_context.session
-        except LookupError:
-            session = None  # not called while a request is being answered
+        # In the background, so that the result is not held up for it. The session
+        # is taken here and handed over: the task must not depend on inheriting the
+        # session of the call that started it.
         _run_in_background(_announce_tools_if_changed(session))
     return call_result
+
+
+async def _on_list_tools(
+    ctx,
+    params: types.PaginatedRequestParams | None,
+) -> types.ListToolsResult:
+    """The SDK's tools/list entry point: hand out the router's tool list."""
+    return types.ListToolsResult(tools=await handle_list_tools())
+
+
+async def _on_call_tool(
+    ctx,
+    params: types.CallToolRequestParams,
+) -> types.CallToolResult:
+    """The SDK's tools/call entry point, keeping the failure shape of the 1.x SDK.
+
+    A failing call is reported to the client as a result with ``isError`` set, with
+    the exception's message as its text, so that the client sees a tool failure it
+    can read and act on rather than a protocol error.
+    """
+    try:
+        return await handle_call_tool(params.name, params.arguments or {}, session=ctx.session)
+    except UrlElicitationRequiredError:
+        # The SDK answers this one with a protocol error of its own: it is not a
+        # failure of the tool, so it goes up as it is. The 1.x SDK did the same.
+        raise
+    except Exception as exc:
+        # A failed call is an expected outcome here (project not open, IDE busy or
+        # absent), so it is reported the way the other failures are: no stack trace.
+        log.warning("Tool %s failed: %s", params.name, exc)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=str(exc))],
+            isError=True,
+        )
+
+
+server = Server(
+    "jetbrains-mcp-router",
+    version=__version__,
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)
 
 
 _background: set[asyncio.Task[None]] = set()  # keeps such tasks alive until they end
@@ -336,6 +372,22 @@ def _run_in_background(work: Coroutine[Any, Any, None]) -> None:
     task = asyncio.ensure_future(work)
     _background.add(task)
     task.add_done_callback(_background.discard)
+
+
+async def _cancel_background() -> None:
+    """Cancel the background tasks and wait until each has finished unwinding.
+
+    cli._close() runs this before it closes the IDE HTTP client: an announcement
+    still in flight would send through that client, and closing the client first
+    would leave the task to fail inside its own error handling. The tasks are
+    cancelled rather than awaited, because a router on its way out must not wait
+    for a fresh probe of its own to time out.
+    """
+    tasks = [task for task in _background if not task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _announce_tools_if_changed(session: ServerSession | None) -> bool:
