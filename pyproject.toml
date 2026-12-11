@@ -1,6 +1,6 @@
 [project]
 name = "jetbrains-mcp-router"
-version = "0.5.0"
+version = "0.5.1"
 description = "Route MCP tool calls to the correct JetBrains IDE based on project path"
 readme = "README.md"
 authors = [{ name = "YuLaiZ", email = "8369157+YuLaiZ@users.noreply.github.com" }]
