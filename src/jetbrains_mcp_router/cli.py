@@ -42,7 +42,10 @@ async def _close() -> None:
 
 async def _run() -> None:
     _load_cache()
-    transport._http = httpx.AsyncClient(timeout=_timeout())
+    # Do not inherit proxy environment variables (e.g. ALL_PROXY=socks5://...):
+    # IDE traffic targets the local IDE endpoint, and a SOCKS proxy env var would
+    # otherwise fail at startup when optional socksio is not installed.
+    transport._http = httpx.AsyncClient(timeout=_timeout(), trust_env=False)
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(read_stream, write_stream, _initialization_options())

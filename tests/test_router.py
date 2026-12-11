@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -4024,4 +4024,40 @@ async def test_t75_shutdown_stops_background_tasks_before_the_ide_client():
         if had_http:
             transport._http = saved_http
         else:
+            del transport._http
+
+
+# ── T76: IDE HTTP client ignores proxy environment variables ──────────────────
+async def test_t76_run_ignores_proxy_environment_variables():
+    print("T76: cli._run() creates an AsyncClient with trust_env=False even under SOCKS proxy env")
+    had_http = hasattr(transport, "_http")
+    saved_http = getattr(transport, "_http", None)
+    seen_client: list[httpx.AsyncClient] = []
+
+    @asynccontextmanager
+    async def fake_stdio():
+        yield object(), object()
+
+    async def fake_run(read_stream, write_stream, init_options):
+        seen_client.append(transport._http)
+
+    proxy_env = {
+        "ALL_PROXY": "socks5://127.0.0.1:1080",
+        "HTTP_PROXY": "http://127.0.0.1:8080",
+    }
+    try:
+        with (
+            patch.dict(os.environ, proxy_env),
+            patch.object(cli, "_load_cache"),
+            patch.object(cli, "stdio_server", fake_stdio),
+            patch.object(cli.server, "run", side_effect=fake_run),
+        ):
+            await cli._run()
+        assert len(seen_client) == 1
+        assert seen_client[0]._trust_env is False
+        print(f"  {P} cli._run() started cleanly under ALL_PROXY=socks5://... with trust_env=False")
+    finally:
+        if had_http:
+            transport._http = saved_http
+        elif hasattr(transport, "_http"):
             del transport._http
