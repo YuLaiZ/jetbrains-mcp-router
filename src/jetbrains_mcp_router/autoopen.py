@@ -10,18 +10,17 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
 
-from . import cache, transport
+from . import cache, ports, transport
 from .cache import _norm, _store_route
 from .discover import _discover_ide, _probe_project, _project_matches_at
 from .ports import (
     _ide_config_dirs,
     _jetbrains_config_root,
     _mcp_server_switched_off,
-    _ports_of_ide,
     _scanned_ports_description,
 )
 from .probe import IdeBusyError, ProbeResult, _probe_budget_label
-from .recent_projects import _recent_projects_for, _RecentProject, _stream_url
+from .recent_projects import _recent_projects_for, _RecentProject
 from .settings import settings
 from .transport import _initialize
 
@@ -44,10 +43,10 @@ def _configured_ide(project_root: Path) -> str | None:
 
 
 async def _ide_reachable(product: str) -> bool:
-    """Whether the MCP server of IDE ``product`` answers on one of its ports."""
-    for port in _ports_of_ide(product):
+    """Whether the MCP server of IDE ``product`` answers on one of its endpoints."""
+    for url in ports._urls_of_ide(product):
         try:
-            await _initialize(_stream_url(port), read_timeout=settings.probe_timeout_seconds)
+            await _initialize(url, read_timeout=settings.probe_timeout_seconds)
         except Exception:
             continue
         return True
@@ -76,17 +75,18 @@ async def _choose_ide(candidates: list[_RecentProject], project_root: Path) -> s
 async def _project_open_at(product: str, project_root: Path) -> str | None:
     """The URL of IDE ``product`` if it has ``project_root`` open, else ``None``.
 
-    The IDE's own ports are asked directly. Discovery only scans the candidate ports,
-    which need not include all of them: with the default port range, an IDE can have
-    the project open and still be missed, and that is no reason to start it again.
+    The IDE's own endpoints are asked directly, from its configuration and, where
+    auto-discovery is on, from its running instance's file. Discovery only scans the
+    candidates, which need not include all of them: with a port range that stops short
+    of the IDE's port, an IDE can have the project open and still be missed, and that
+    is no reason to start it again.
 
     Each port gets the usual probe budget, as in discovery. One that stays inconclusive
     is not proof that the project is closed: the IDE may merely be busy, so
     :class:`IdeBusyError` is raised and nothing is started.
     """
     normalized = _norm(str(project_root))
-    for port in _ports_of_ide(product):
-        url = _stream_url(port)
+    for url in ports._urls_of_ide(product):
         state = await _probe_project(url, normalized)
         if state is ProbeResult.MATCHED:
             log.info("%s has %s open already; nothing to start", product, project_root)
@@ -152,28 +152,28 @@ def _launch_ide(product: str, project_root: Path) -> None:
 async def _wait_for_project(product: str, project_root: Path) -> str:
     """Wait until IDE ``product`` has ``project_root`` open, and return its URL.
 
-    Only the IDE's own ports are asked, one probe at a time, and ``openTimeout`` alone
-    bounds the wait. An IDE that has just been started is slow to answer and rejects
-    what it accepts a moment later, so neither a rejection nor a timeout here counts
-    against it, unlike in :func:`_probe_project`. Its settings are read again every
-    few seconds, because an IDE that finds its default port taken moves to another
-    one and records it there.
+    Only the IDE's own endpoints are asked, one probe at a time, and ``openTimeout``
+    alone bounds the wait. An IDE that has just been started is slow to answer and
+    rejects what it accepts a moment later, so neither a rejection nor a timeout here
+    counts against it, unlike in :func:`_probe_project`. Its endpoints are read again
+    every few seconds, because an IDE that finds its default port taken moves to
+    another one, which it records in its settings and, on newer builds, in its
+    discovery file.
 
     Raises :class:`IdeOpenError` when the timeout runs out.
     """
     normalized = _norm(str(project_root))
     deadline = time.monotonic() + settings.open_timeout_seconds
-    ports = _ports_of_ide(product)
+    urls = ports._urls_of_ide(product)
     reread_at = time.monotonic() + _OPEN_PORT_REREAD_SECONDS
     while True:
-        for port in ports:
+        for url in urls:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             attempt_timeout = remaining
             if settings.probe_timeout_seconds is not None:
                 attempt_timeout = min(settings.probe_timeout_seconds, remaining)
-            url = _stream_url(port)
             state = await _project_matches_at(url, normalized, read_timeout=attempt_timeout)
             if state is ProbeResult.MATCHED:
                 log.info("%s has opened %s", product, project_root)
@@ -186,7 +186,7 @@ async def _wait_for_project(product: str, project_root: Path) -> str:
                 "may not be enabled. Look at the IDE, then retry the call."
             )
         if time.monotonic() >= reread_at:
-            ports = _ports_of_ide(product)
+            urls = ports._urls_of_ide(product)
             reread_at = time.monotonic() + _OPEN_PORT_REREAD_SECONDS
         await asyncio.sleep(min(_OPEN_POLL_SECONDS, deadline - time.monotonic()))
 

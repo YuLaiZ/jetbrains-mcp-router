@@ -14,9 +14,9 @@ from mcp import UrlElicitationRequiredError, types
 from mcp.server import Server
 from mcp.server.session import ServerSession
 
-from . import __version__, autoopen, transport
+from . import __version__, autoopen, ports, transport
 from .cache import _load_tools_cache, _store_tools_cache
-from .ports import _candidate_ports, _scanned_ports_description
+from .ports import _scanned_ports_description
 from .probe import (
     IdeHTTPError,
     NotAnMcpServerError,
@@ -24,7 +24,7 @@ from .probe import (
     _classify_probe_failure,
     _log_http_failure,
 )
-from .recent_projects import _recent_projects_for, _stream_url
+from .recent_projects import _recent_projects_for
 from .settings import _TIMEOUT_UNSET, settings
 from .transport import (
     _post,
@@ -81,7 +81,7 @@ async def handle_list_tools() -> list[types.Tool]:
     the coding agent can see and invoke all available tools regardless of which
     IDE happens to respond first.
 
-    All candidate ports are probed concurrently to avoid sequential timeouts on
+    All candidate endpoints are probed concurrently to avoid sequential timeouts on
     dead ports (each dead port takes ~2 s on Windows; sequential × 8 dead = 16+ s).
 
     When no IDE answers at all, the union from the last time one did is returned in
@@ -97,36 +97,35 @@ async def handle_list_tools() -> list[types.Tool]:
         _TIMEOUT_UNSET if settings.probe_timeout_seconds is None else settings.probe_timeout_seconds
     )
 
-    async def _fetch_from(port: int) -> tuple[list[dict], bool]:
-        """The tools of the IDE at ``port``, and whether it may have more than it gave.
+    async def _fetch_from(url: str) -> tuple[list[dict], bool]:
+        """The tools of the IDE at ``url``, and whether it may have more than it gave.
 
-        Most ports have nothing to ask, which leaves the second value false. An IDE
+        Most endpoints have nothing to ask, which leaves the second value false. An IDE
         that is there but did not answer in time, or failed, may hold tools of its own
-        that are missing from what the other IDEs gave, which leaves it true. A port
-        that cannot even be connected to is judged as a routing probe judges it, see
-        :func:`_classify_probe_failure`.
+        that are missing from what the other IDEs gave, which leaves it true. An
+        endpoint that cannot even be connected to is judged as a routing probe judges
+        it, see :func:`_classify_probe_failure`.
         """
-        url = _stream_url(port)
         ide_known_there = url in transport._session_ids
         try:
             result = await _post(url, "tools/list", {}, read_timeout=list_read_timeout)
             tools = result.get("tools", [])
-            log.info("Collected %d tools from port %d", len(tools), port)
+            log.info("Collected %d tools from %s", len(tools), url)
             return tools, False
         except (ConnectionError, TimeoutError, NotAnMcpServerError) as exc:
-            log.debug("tools/list at port %d unreachable: %s", port, exc)
+            log.debug("tools/list at %s unreachable: %s", url, exc)
             short = _classify_probe_failure(exc, ide_known_there=ide_known_there)
             return [], short is ProbeResult.INDETERMINATE
         except IdeHTTPError as exc:
-            _log_http_failure(f"tools/list at port {port}", exc.status_code)
+            _log_http_failure(f"tools/list at {url}", exc.status_code)
             return [], _classify_probe_failure(exc) is ProbeResult.INDETERMINATE
         except Exception as exc:
-            log.warning("tools/list at port %d failed unexpectedly: %s", port, exc)
+            log.warning("tools/list at %s failed unexpectedly: %s", url, exc)
             return [], True
 
-    ports = _candidate_ports()
+    urls = ports._candidate_urls()
     fetched = await asyncio.gather(
-        *(_fetch_from(p) for p in ports),
+        *(_fetch_from(url) for url in urls),
         return_exceptions=False,
     )
     for tools, _ in fetched:
@@ -156,7 +155,7 @@ async def handle_list_tools() -> list[types.Tool]:
     if not seen:
         if not settings.auto_open:
             raise RuntimeError(
-                f"No JetBrains IDE found. {_scanned_ports_description(ports)} "
+                f"No JetBrains IDE found. {_scanned_ports_description(urls)} "
                 "Start an IDE with MCP server enabled."
             )
         # Nothing to offer and no list to stand in: without one tool the client has

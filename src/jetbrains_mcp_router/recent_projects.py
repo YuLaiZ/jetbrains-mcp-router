@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ports import _ide_config_dirs, _jetbrains_config_root
-from .settings import settings
 
 
 @dataclass(frozen=True)
@@ -107,11 +106,3 @@ def _recent_projects_for(project: Path) -> list[_RecentProject]:
         elif recent.path == deepest:
             matches.append(recent)
     return matches
-
-
-def _stream_url(port: int) -> str:
-    return f"http://{settings.host}:{port}/stream"
-
-
-
-

@@ -61,7 +61,8 @@ def _make_log_handlers() -> list[logging.Handler]:
     stderr_handler.setLevel(logging.DEBUG if debug else logging.WARNING)
     handlers: list[logging.Handler] = [stderr_handler]
 
-    log_file = os.environ.get("JBMCP_LOG_FILE", settings.log_file)
+    # Like the setting, the variable takes ~; "" stays "no file logging".
+    log_file = os.path.expanduser(os.environ.get("JBMCP_LOG_FILE", settings.log_file))
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file, encoding="utf-8")

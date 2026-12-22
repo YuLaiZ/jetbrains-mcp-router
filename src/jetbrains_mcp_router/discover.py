@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import probe, transport
+from . import ports, probe, transport
 from .cache import _norm
-from .ports import _candidate_ports
+from .ports import _url_port
 from .probe import (
     IdeBusyError,
     IdeHTTPError,
@@ -21,7 +21,6 @@ from .probe import (
     _log_http_failure,
     _probe_budget_label,
 )
-from .recent_projects import _stream_url
 from .settings import _TIMEOUT_UNSET, settings
 from .transport import _post
 
@@ -324,22 +323,50 @@ async def _probe_project(
         await asyncio.sleep(pause)
 
 
-def _probe_order(ports: list[int]) -> list[int]:
-    """The ports in the order their probes are started: the known IDEs first.
+def _instance_has_project(instance: ports._IdeInstance, normalized: str) -> bool:
+    """Whether a running IDE's ``openProjectPaths`` names ``normalized`` or a directory above it."""
+    for raw in instance.open_projects:
+        try:
+            if Path(normalized).is_relative_to(Path(_norm(raw))):
+                return True
+        except (OSError, ValueError):
+            # A path the router cannot read is skipped; the one after it may be the project's.
+            continue
+    return False
 
-    A port the router holds a session with has an IDE behind it for sure, so it is
-    asked before the rest, which keep their order (a stable sort). Every port is
-    probed all the same, at once (see _discover_ide): the order decides which probe
-    goes first, and where a port that an IDE's own records name would go, never
-    which probes wait for which.
+
+def _probe_order(urls: list[str], project_path: str) -> list[str]:
+    """The URLs in the order their probes are started.
+
+    First the running IDEs whose ``openProjectPaths`` name the project or a directory
+    above it, then the IDEs the router holds a session with, which have an IDE behind
+    them for sure, then the rest in their order (a stable sort). Every URL is probed
+    all the same, at once (see _discover_ide): the order decides which probe goes
+    first, never which probes wait for which. The paths are a hint from files written
+    as the IDEs started, so a project none of them names is routed all the same when
+    an IDE has it open.
     """
-    return sorted(ports, key=lambda port: _stream_url(port) not in transport._session_ids)
+    normalized = _norm(project_path)
+    preferred: set[str] = set()
+    if ports._discovery_allowed():
+        for instance in ports._read_discovery_instances():
+            if _instance_has_project(instance, normalized):
+                preferred.add(instance.url)
+
+    def rank(url: str) -> int:
+        if url in preferred:
+            return 0
+        if url in transport._session_ids:
+            return 1
+        return 2
+
+    return sorted(urls, key=rank)
 
 
 async def _discover_ide(project_path: str) -> str | None:
-    """Concurrently probe all candidate ports; return the URL that owns the project.
+    """Concurrently probe every candidate endpoint; return the URL that owns the project.
 
-    Every candidate is probed at once, the known IDEs first (see _probe_order), and
+    Every candidate is probed at once, the most promising first (see _probe_order), and
     all share one deadline: the probe budget, counted from here. Probing stops as
     soon as one IDE matches, whatever the others are doing, so that an IDE which is
     busy, or one that does not answer at all while the probe timeout is off, holds
@@ -352,17 +379,16 @@ async def _discover_ide(project_path: str) -> str | None:
     deadline = _probe_deadline()
     matched = asyncio.Event()
 
-    async def probe(port: int) -> tuple[int, str, ProbeResult]:
-        url = _stream_url(port)
+    async def probe(url: str) -> tuple[str, ProbeResult]:
         state = await _probe_project(
             url, normalized, deadline=deadline, stop=matched
         )
         if state is ProbeResult.MATCHED:
             matched.set()
-        return port, url, state
+        return url, state
 
-    tasks = [asyncio.ensure_future(probe(p)) for p in _probe_order(_candidate_ports())]
-    states: dict[int, tuple[str, ProbeResult]] = {}
+    tasks = [asyncio.ensure_future(probe(u)) for u in _probe_order(ports._candidate_urls(), normalized)]
+    states: dict[str, ProbeResult] = {}
     pending: set[asyncio.Future] = set(tasks)
     try:
         while pending:
@@ -370,9 +396,9 @@ async def _discover_ide(project_path: str) -> str | None:
                 pending, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
-                port, url, state = task.result()
-                states[port] = (url, state)
-            if any(state is ProbeResult.MATCHED for _, state in states.values()):
+                url, state = task.result()
+                states[url] = state
+            if any(state is ProbeResult.MATCHED for state in states.values()):
                 break
     finally:
         for task in pending:
@@ -380,14 +406,14 @@ async def _discover_ide(project_path: str) -> str | None:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    for _, (url, state) in sorted(states.items()):
+    # By port, so that of two IDEs that have the project the one on the lower port
+    # is routed to, as it was when candidates were ports alone.
+    for url, state in sorted(states.items(), key=lambda item: _url_port(item[0])):
         if state is ProbeResult.MATCHED:
             log.info("Discovered %s → %s", normalized, url)
             return url
 
-    inconclusive = [
-        url for url, state in states.values() if state is ProbeResult.INDETERMINATE
-    ]
+    inconclusive = [url for url, state in states.items() if state is ProbeResult.INDETERMINATE]
     if inconclusive:
         raise IdeBusyError(
             f"No JetBrains IDE answered for project: {normalized}\n"

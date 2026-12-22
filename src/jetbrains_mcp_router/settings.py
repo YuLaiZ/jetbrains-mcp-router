@@ -11,7 +11,15 @@ from typing import Any
 
 _TIMEOUT_UNSET = object()
 _RUNTIME_DIR = Path.home() / ".jetbrains-mcp-router"
-_CONFIG_PATH = Path(os.environ.get("JBMCP_CONFIG") or _RUNTIME_DIR / "config.json")
+
+
+def _config_path() -> Path:
+    """The config file to read: the one ``JBMCP_CONFIG`` names, else the one in the runtime directory.
+
+    Read whenever the settings are loaded rather than once at import, so that the
+    variable counts however it is set by then. Like every path setting it takes ``~``.
+    """
+    return Path(os.path.expanduser(os.environ.get("JBMCP_CONFIG") or _RUNTIME_DIR / "config.json"))
 
 
 @dataclass
@@ -35,7 +43,7 @@ class Settings:
     # An empty log file means "no file logging"; the default sits next to the cache file.
     log_file: str = str(_RUNTIME_DIR / "router.log")
     debug: bool = False
-    auto_discover_ports: bool = False
+    auto_discover_ports: bool = True
     jetbrains_config_dir: str = ""
     deny_tools: frozenset[str] = field(default_factory=frozenset)
     auto_open: bool = False
@@ -95,8 +103,19 @@ def _to_str(value: Any, name: str) -> str:
     return value
 
 
+def _expand_user(text: str) -> str:
+    """A path with ``~`` expanded. An empty path stays empty: where a path can be
+    given it usually means "off", as an empty ``logFile`` means no file logging."""
+    return os.path.expanduser(text) if text else text
+
+
 def _to_path(value: Any, name: str) -> Path:
-    return Path(_to_str(value, name))
+    return Path(_expand_user(_to_str(value, name)))
+
+
+def _to_user_path(value: Any, name: str) -> str:
+    """A string setting that names a path, with ``~`` expanded; ``""`` stays ``""``."""
+    return _expand_user(_to_str(value, name))
 
 
 def _to_bool(value: Any, name: str) -> bool:
@@ -131,7 +150,8 @@ def _to_open_commands(value: Any, name: str) -> dict[str, tuple[str, ...]]:
                 f"{name}[{product!r}] must be a non-empty list of argument strings, "
                 f"got {argv!r}"
             )
-        commands[product] = tuple(argv)
+        # An argument that is a path may be given with ~, like the project it opens.
+        commands[product] = tuple(_expand_user(arg) for arg in argv)
     return commands
 
 
@@ -141,12 +161,14 @@ def _to_ide_for_project(value: Any, name: str) -> dict[str, str]:
         raise ValueError(
             f"{name} must be an object mapping a project path to an IDE, got {value!r}"
         )
+    projects: dict[str, str] = {}
     for project, product in value.items():
         if not isinstance(project, str) or not project or product not in _IDE_PORT_STEPS:
             raise ValueError(
                 f"{name}[{project!r}] must name a known IDE such as GoLand, got {product!r}"
             )
-    return dict(value)
+        projects[_expand_user(project)] = product
+    return projects
 
 
 def _int_from_text(raw: str, name: str) -> int:
@@ -284,7 +306,9 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
         _to_path,
         empty_means_unset=False,
     )
-    settings.default_project = take("JBMCP_DEFAULT_PROJECT", "defaultProject", "")
+    settings.default_project = take(
+        "JBMCP_DEFAULT_PROJECT", "defaultProject", "", _to_user_path
+    )
 
     # Timeouts in seconds; the optional ones may also be off (none in the env, null in
     # the file).
@@ -316,16 +340,21 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
         "JBMCP_LOG_FILE",
         "logFile",
         str(settings.cache_path.parent / "router.log"),
+        _to_user_path,
         empty_means_unset=False,
     )
     settings.debug = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
 
-    # Port auto-discovery, see _candidate_ports(). Unlike JBMCP_DEBUG it is a real
+    # Port auto-discovery, see _candidate_urls(). On by default: the running IDEs'
+    # discovery files and the installed IDEs' configuration give the ports, and a
+    # port range given explicitly is kept as it is. Unlike JBMCP_DEBUG it is a real
     # switch: 0, false, no and off turn it off, also where the file has it on.
     settings.auto_discover_ports = take(
-        "JBMCP_AUTO_DISCOVER_PORTS", "autoDiscoverPorts", False, _to_bool
+        "JBMCP_AUTO_DISCOVER_PORTS", "autoDiscoverPorts", True, _to_bool
     )
-    settings.jetbrains_config_dir = take("JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "")
+    settings.jetbrains_config_dir = take(
+        "JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "", _to_user_path
+    )
 
     # Tools kept from the client; nothing is kept back unless this is set.
     settings.deny_tools = take("JBMCP_DENY_TOOLS", "denyTools", [], _to_tool_names)
@@ -382,7 +411,7 @@ def _load_settings(config_path: Path | None = None) -> list[str]:
     """
     problems: list[str] = []
     file_settings = _read_config_file(
-        _CONFIG_PATH if config_path is None else config_path, problems
+        _config_path() if config_path is None else config_path, problems
     )
     looked_up = _apply_settings(file_settings, problems)
     for key in sorted(set(file_settings) - looked_up):

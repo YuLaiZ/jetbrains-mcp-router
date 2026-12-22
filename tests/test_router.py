@@ -26,10 +26,14 @@ from mcp.shared.memory import create_client_server_memory_streams
 # left in the real runtime directory would be served to a real router session. These
 # only fill in variables that are unset, so setting them yourself still chooses the
 # files. The router reads the variables as it is imported, which is why this is first.
+# Port auto-discovery is on by default and reads the IDE configuration of the machine
+# the tests run on; the tests that go by a port range expect it off, and those that
+# go by discovery set it on for a directory of their own (settings_with_discovery).
 _scratch = tempfile.TemporaryDirectory(prefix="jetbrains-mcp-router-tests-")
 os.environ.setdefault("JBMCP_CACHE", str(Path(_scratch.name) / "cache.json"))
 os.environ.setdefault("JBMCP_TOOLS_CACHE", str(Path(_scratch.name) / "tools.json"))
 os.environ.setdefault("JBMCP_LOG_FILE", str(Path(_scratch.name) / "router.log"))
+os.environ.setdefault("JBMCP_AUTO_DISCOVER_PORTS", "0")
 import jetbrains_mcp_router
 from jetbrains_mcp_router import (
     autoopen,
@@ -558,7 +562,7 @@ def test_t32_no_config_file_is_environment_only():
         "probe_timeout_seconds": 10.0,
         "probe_budget_seconds": 60.0,
         "debug": False,
-        "auto_discover_ports": False,
+        "auto_discover_ports": True,
         "jetbrains_config_dir": "",
         "port_range_explicit": False,
         "deny_tools": frozenset(),
@@ -786,13 +790,13 @@ def test_t36_bad_environment_variable_still_raises():
 
 # ── T37: JBMCP_CONFIG selects the config file ────────────────────────────────
 def test_t37_config_path_from_env():
-    print("T37: JBMCP_CONFIG selects the config file path")
+    print("T37: JBMCP_CONFIG selects the config file path, read each time the settings are")
 
     def config_path_in(env):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("JBMCP_")}
         clean.update(env)
         out = subprocess.run(
-            [sys.executable, "-c", "import jetbrains_mcp_router.settings as m; print(m._CONFIG_PATH)"],
+            [sys.executable, "-c", "import jetbrains_mcp_router.settings as m; print(m._config_path())"],
             cwd=Path(__file__).parent,
             env=clean,
             capture_output=True,
@@ -804,8 +808,26 @@ def test_t37_config_path_from_env():
     assert config_path_in({"JBMCP_CONFIG": "/tmp/wherever/router.json"}) == Path(
         "/tmp/wherever/router.json"
     )
+    assert config_path_in({"JBMCP_CONFIG": "~/wherever/router.json"}) == (
+        Path.home() / "wherever" / "router.json"
+    ), "like every path setting, the config file path takes ~"
     assert config_path_in({}) == Path.home() / ".jetbrains-mcp-router" / "config.json"
-    print(f"  {P} JBMCP_CONFIG honoured; default is ~/.jetbrains-mcp-router/config.json\n")
+    print(f"  {P} JBMCP_CONFIG honoured, with ~ expanded; default is ~/.jetbrains-mcp-router/config.json")
+
+    # The variable is read when the settings are loaded, not once at import: a changed
+    # value names the file the next load reads.
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, port_start in (("a.json", 64001), ("b.json", 64002)):
+            write_config(Path(tmp) / name, {"portStart": port_start})
+        try:
+            for name, port_start in (("a.json", 64001), ("b.json", 64002)):
+                with env_overrides(JBMCP_CONFIG=str(Path(tmp) / name)):
+                    problems = jetbrains_mcp_router.settings._load_settings()
+                assert problems == [], problems
+                assert settings.port_start == port_start, (name, settings.port_start)
+        finally:
+            jetbrains_mcp_router.settings._load_settings(_NO_CONFIG)
+    print(f"  {P} a changed JBMCP_CONFIG is honoured by the next _load_settings(), no reimport\n")
 
 
 # ── T38: main() reads the config before logging starts, then reports problems ─
@@ -828,7 +850,7 @@ def test_t38_main_reports_config_problems():
 
         with (
             settings_from(config, **NO_ENV),
-            patch("jetbrains_mcp_router.settings._CONFIG_PATH", config),
+            env_overrides(JBMCP_CONFIG=str(config)),  # main() reads the file the variable names
             patch.object(cli.asyncio, "run", side_effect=lambda coro: coro.close()),
             patch.object(cli.logging, "basicConfig", side_effect=fake_basic_config),
             patch.object(cli.log, "warning") as warn,
@@ -968,42 +990,41 @@ def test_t42_versions_compare_numerically():
         print(f"  {P} three-part versions compare by their numbers\n")
 
 
-# ── T43: auto-discovery is off by default and yields to an explicit range ────
+# ── T43: auto-discovery is on by default, yields to an explicit range, and can be switched off ──
 def test_t43_candidate_ports_switch_and_priority():
-    print("T43: auto-discovery is off by default and yields to an explicit port range")
+    print("T43: auto-discovery is on by default, yields to an explicit port range, and can be switched off")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ide_config(root, "GoLand2026.3", enableMcpServer="true")
+        config = write_config(root / "config.json", {"jetbrainsConfigDir": str(root)})
 
-        with settings_from(_NO_CONFIG, **NO_ENV):
-            assert ports._candidate_ports() == list(range(64342, 64352))
-            print(f"  {P} off by default: portStart onwards for portCount ports, as before")
-
-        with settings_with_discovery(root):
+        # On by default: the file names the directory and says nothing about the switch.
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
             assert ports._candidate_ports() == [64422]
-            print(f"  {P} on: the discovered ports replace the range")
+            print(f"  {P} on by default: the discovered ports replace the range")
 
         # An explicit range wins, whether it comes from the config file ...
         write_config(
-            root / "config.json",
-            {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root), "portCount": 3},
+            config,
+            {"jetbrainsConfigDir": str(root), "portCount": 3},
         )
-        with settings_from(root / "config.json", **NO_ENV):
+        with settings_from(config, **NO_ENV):
             assert ports._candidate_ports() == [64342, 64343, 64344]
             print(f"  {P} on, with portCount in the file: the explicit range is kept")
 
-        # The environment can switch it on too, and name the directory.
-        switched_on = NO_ENV | {
-            "JBMCP_AUTO_DISCOVER_PORTS": "1",
+        # The environment can name the directory too, and switch it off.
+        switched_off = NO_ENV | {
+            "JBMCP_AUTO_DISCOVER_PORTS": "0",
             "JBMCP_JETBRAINS_CONFIG_DIR": str(root),
         }
-        with settings_from(_NO_CONFIG, **switched_on):
-            assert ports._candidate_ports() == [64422], ports._candidate_ports()
-            print(f"  {P} on through JBMCP_AUTO_DISCOVER_PORTS=1, directory from the environment")
+        with settings_from(_NO_CONFIG, **switched_off):
+            assert ports._candidate_ports() == list(range(64342, 64352))
+            print(f"  {P} JBMCP_AUTO_DISCOVER_PORTS=0: the port range is scanned, as before")
 
         # The other spellings work too, whatever the file says.
-        config = write_config(
-            root / "config.json",
+        write_config(
+            config,
             {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root)},
         )
         for off in ("0", "false", "NO", " Off "):
@@ -1023,21 +1044,21 @@ def test_t43_candidate_ports_switch_and_priority():
         # A port range the file gets wrong is not an explicit range: the value was
         # rejected and the default is in force, so auto-discovery stays on.
         write_config(
-            root / "config.json",
+            config,
             {
                 "autoDiscoverPorts": True,
                 "jetbrainsConfigDir": str(root),
                 "portStart": "bad",
             },
         )
-        with settings_from(root / "config.json", **NO_ENV) as problems:
+        with settings_from(config, **NO_ENV) as problems:
             assert ports._candidate_ports() == [64422], ports._candidate_ports()
             assert any("'portStart'" in problem for problem in problems), problems
         print(f"  {P} a rejected portStart is reported and does not count as an explicit range")
 
         # An explicit range always wins, from the file or from the environment.
-        config = write_config(
-            root / "config.json",
+        write_config(
+            config,
             {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root)},
         )
         with settings_from(config, **(NO_ENV | {"JBMCP_PORT_START": "70000"})):
@@ -1045,16 +1066,23 @@ def test_t43_candidate_ports_switch_and_priority():
             print(f"  {P} on, with JBMCP_PORT_START set: the explicit range is kept\n")
 
 
-# ── T44: auto-discovery finding nothing is reported clearly ──────────────────
+# ── T44: what auto-discovery found to scan, or why nothing, is reported clearly ──
 async def test_t44_discovery_found_nothing_is_reported():
-    print("T44: auto-discovery finding nothing is reported clearly")
+    print("T44: what auto-discovery found to scan, or why nothing, is reported clearly")
+
+    async def refused(target_url, **kw):
+        raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
+
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)  # no IDE configuration at all
-        (root / "Toolbox").mkdir()
         mock = AsyncMock()
+        mock.post.side_effect = refused
         transport._http = mock
         try:
-            with settings_with_discovery(root):
+            # IDEs are installed, and every one has its MCP server switched off: nothing
+            # is probed, and the port range is not scanned in their place.
+            off = Path(tmp) / "off"
+            ide_config(off, "GoLand2026.3", enableMcpServer="false")
+            with settings_with_discovery(off):
                 assert ports._candidate_ports() == []
                 try:
                     await autoopen._route(_fake_path("project_a"))
@@ -1068,9 +1096,33 @@ async def test_t44_discovery_found_nothing_is_reported():
                     listing_error = str(e)
             assert "No JetBrains IDE found" in routing_error, routing_error
             for message in (routing_error, listing_error):
-                assert "auto-discovery found no IDE" in message and str(root) in message, message
-            assert not mock.post.called, "with no port to probe, nothing is sent"
-            print(f"  {P} nothing probed; routing and tool listing both say why\n")
+                assert "No endpoint was scanned" in message and str(off) in message, message
+                assert "switched off" in message, message
+            assert not mock.post.called, "with no endpoint to probe, nothing is sent"
+            print(f"  {P} every IDE switched off: nothing probed; routing and tool listing both say why")
+
+            # Nothing to go by at all, no IDE configuration and no running IDE: the
+            # default port range is scanned after all, and the error says so.
+            empty = Path(tmp) / "empty"
+            (empty / "Toolbox").mkdir(parents=True)
+            with settings_with_discovery(empty):
+                assert ports._candidate_ports() == list(range(64342, 64352))
+                try:
+                    await autoopen._route(_fake_path("project_a"))
+                    raise AssertionError("should have raised RuntimeError")
+                except RuntimeError as e:
+                    routing_error = str(e)
+                try:
+                    await server.handle_list_tools()
+                    raise AssertionError("should have raised RuntimeError")
+                except RuntimeError as e:
+                    listing_error = str(e)
+            asked = sorted({call.args[0] for call in mock.post.call_args_list})
+            assert asked == [f"http://127.0.0.1:{p}/stream" for p in range(64342, 64352)], asked
+            for message in (routing_error, listing_error):
+                assert "Scanned 10 endpoint(s)" in message and ":64342/stream" in message, message
+                assert "No endpoint was scanned" not in message, message
+            print(f"  {P} no IDE configuration to go by: the default range is scanned, and listed in the error\n")
         finally:
             reset()
 
@@ -2368,13 +2420,17 @@ def cache_config(tmp, **settings):
 
     The cache paths go into the config on purpose. NO_ENV unsets the variables that
     would point them at the scratch directory, and a test that routes or lists tools
-    would otherwise write the real files.
+    would otherwise write the real files. Port auto-discovery is off unless ``settings``
+    say otherwise: on, it would read the IDE configuration of this machine, and the
+    tests that go by a port range expect it off (open_settings() switches it on for
+    a configuration directory of its own).
     """
     return write_config(
         Path(tmp) / "config.json",
         {
             "cachePath": str(Path(tmp) / "cache.json"),
             "toolsCachePath": str(Path(tmp) / "tools.json"),
+            "autoDiscoverPorts": False,
             **settings,
         },
     )
@@ -5177,3 +5233,374 @@ async def test_t86_busy_known_ide_does_not_hold_up_another_with_the_project():
         finally:
             settings.port_start, settings.port_count, settings.cache_path = old_start, old_count, old_cache_path
             reset()
+
+
+# Discovered-instance helpers: the file a running IDE writes, and several IDEs at once.
+def discovery_instance(root, number, mcp_server_url, product="GoLand2026.3", projects=(), **extra):
+    """Write <root>/discovery/<number>-ide-instance.json as a running IDE does; return its path.
+
+    The record's ``pid`` is ``number``, the IDE is ``product`` by its configuration
+    directory, which is how the router tells it, and ``projects`` are its
+    ``openProjectPaths``. With ``mcp_server_url`` None the IDE's MCP server is off, and
+    no URL is written, as such an IDE writes none. ``extra`` go on top of the record,
+    ``pid`` included, for files that are damaged or incomplete.
+    """
+    directory = Path(root) / "discovery"
+    directory.mkdir(parents=True, exist_ok=True)
+    product_name = {"IntelliJIdea": "IntelliJ IDEA"}.get(product.split("20")[0], product.split("20")[0])
+    data = {
+        "url": "http://127.0.0.1:63345",
+        "pid": number,
+        "paths": {"config": str(Path(root) / product)},
+        "ideInfo": {"productCode": "XX", "productName": product_name, "buildNumber": "XX-263.9005.82"},
+        "properties": {"openProjectPaths": [str(path) for path in projects]},
+    }
+    if mcp_server_url is not None:
+        data["properties"]["mcpServerUrl"] = mcp_server_url
+    data.update(extra)
+    file = directory / f"{number}-ide-instance.json"
+    file.write_text(json.dumps(data), encoding="utf-8")
+    return file
+
+
+def serving(*ides):
+    """A post for the IDE client that answers each request from the IDE with that port.
+
+    A port none of the ``ides`` is on has nothing listening, and refuses the connection.
+    Returns the mock, which records every request the router sends.
+    """
+    mock = AsyncMock()
+
+    async def post(target_url, **kw):
+        for ide in ides:
+            if target_url == f"http://127.0.0.1:{ide.port}/stream":
+                return await ide.post(target_url, **kw)
+        raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
+
+    mock.post.side_effect = post
+    transport._http = mock
+    return mock
+
+
+# ── T87: running IDEs are found through their discovery files, next to IDEs without them ──
+async def test_t87_running_ides_are_found_through_their_discovery_files():
+    print("T87: running IDEs are found through their discovery files, next to IDEs that write none")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        above = svc.parent  # the folder the project sits in
+        root = Path(tmp) / "config"
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")  # on 64422, the port its file names too
+        ide_config(root, "WebStorm2026.3", enableMcpServer="true")  # an older IDE: no file, 64542
+        goland_url = "http://127.0.0.1:64422/stream"
+        idea_url = "http://[::1]:64342/stream"  # the other loopback family, as its file names it
+        webstorm_url = "http://127.0.0.1:64542/stream"
+        discovery_instance(root, 4242, goland_url, projects=[above])
+        discovery_instance(root, 4243, idea_url, product="IntelliJIdea2026.3", projects=[_fake_path("elsewhere")])
+        config = cache_config(tmp, autoDiscoverPorts=True, jetbrainsConfigDir=str(root))
+        goland = StartableIde(64422, _fake_path("other"))  # running, with another project open
+        webstorm = StartableIde(64542, svc, tools=IDE_TOOLS)  # the older IDE, which has this one
+        reset()
+        try:
+            with settings_from(config, **NO_ENV), patch.object(ports, "_pid_alive", return_value=True):
+                found = {instance.url: instance for instance in ports._read_discovery_instances()}
+                assert set(found) == {goland_url, idea_url}, found
+                assert found[goland_url].product == "GoLand" and found[goland_url].open_projects == (str(above),)
+                assert found[idea_url].product == "IntelliJIdea", "by its configuration directory, not its product name"
+                print(f"  {P} both files read: the URL as written, the IDE by its configuration directory, the open projects")
+
+                # GoLand's port is named by its file and by its configuration alike: once.
+                assert ports._candidate_urls() == [idea_url, goland_url, webstorm_url], ports._candidate_urls()
+                assert ports._candidate_ports() == [64342, 64422, 64542]
+                assert ports._urls_of_ide("GoLand") == [goland_url]
+                assert ports._urls_of_ide("WebStorm") == [webstorm_url], "no file: its configuration alone"
+                assert ports._urls_of_ide("IntelliJIdea") == [idea_url]
+                print(f"  {P} the candidates: the files' URLs as written, IPv6 included, and the older IDE's port, each once")
+
+                # The order the probes start in: the IDE whose file names the project or a
+                # folder above it first, then an IDE the router knows, then the rest.
+                transport._session_ids[webstorm_url] = "s1"
+                assert discover._probe_order(ports._candidate_urls(), str(svc / "pkg")) == [
+                    goland_url, webstorm_url, idea_url
+                ]
+                assert discover._probe_order(ports._candidate_urls(), _fake_path("unrelated")) == [
+                    webstorm_url, idea_url, goland_url
+                ]
+                transport._session_ids.clear()
+                print(f"  {P} probes start with the IDEs whose files name the project, then the known ones, then the rest")
+
+                # An entry of openProjectPaths the router cannot read is skipped, not
+                # held against the project: the one after it may name it.
+                damaged = ports._IdeInstance(goland_url, "GoLand", ("/no/such\x00path", str(above)))
+                assert discover._instance_has_project(damaged, cache._norm(str(svc / "pkg"))), \
+                    "the path after the one that cannot be read"
+                print(f"  {P} an openProjectPaths entry that cannot be read is skipped; the ones after it still count")
+
+                # Routing: the project is the older IDE's, which no file names. The hinted
+                # IDE is asked first and does not have it; every candidate is probed all the same.
+                mock = serving(goland, webstorm)
+                goland.running = webstorm.running = True
+                assert await autoopen._route(str(svc)) == webstorm_url
+                asked = [call.args[0] for call in mock.post.call_args_list]
+                assert asked[0] == goland_url, asked[:3]
+                assert {goland_url, idea_url, webstorm_url} <= set(asked), asked
+                assert cache._route_cache[cache._norm(str(svc))] == webstorm_url
+                print(f"  {P} routed to the older IDE that has the project, the hinted one having been asked first")
+        finally:
+            reset()
+    print()
+
+
+# ── T88: a discovery file that cannot be trusted is skipped, and the rest still count ──
+def test_t88_damaged_discovery_files_are_skipped():
+    print("T88: discovery files that are damaged, stale or point elsewhere are skipped")
+    assert ports._pid_alive(os.getpid()) is True, "the test's own process runs"
+    for no_pid in (0, -1, "4242", None, True):
+        assert ports._pid_alive(no_pid) is False, no_pid
+    # A pid more than a DWORD holds is no process': Windows would cut it down to
+    # another's, and POSIX's kill takes no C int that large.
+    too_large = 0x1_0000_0000
+    assert ports._pid_alive(too_large) is False, too_large
+    assert ports._pid_alive_windows(too_large) is False, too_large
+    assert ports._mcp_server_url("http://[::1]:64342/stream") == "http://[::1]:64342/stream"
+    assert ports._mcp_server_url("http://127.0.0.1:0/stream") is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "config"
+        good = "http://127.0.0.1:64422/stream"
+        discovery_instance(root, 4243, good)
+        on_localhost = "http://localhost:64342/stream"  # this machine too, under its name
+        discovery_instance(root, 4251, on_localhost)
+        # Left behind by an IDE that has quit since.
+        discovery_instance(root, 9999, "http://127.0.0.1:64399/stream")
+        # Damaged in the ways a file can be.
+        directory = root / "discovery"
+        (directory / "1-ide-instance.json").write_text("{not json", encoding="utf-8")
+        (directory / "2-ide-instance.json").write_text("[1, 2, 3]", encoding="utf-8")
+        (directory / "3-ide-instance.json").write_text(json.dumps({"pid": 4243}), encoding="utf-8")
+        discovery_instance(root, 4244, None)  # the IDE's MCP server is off: it writes no URL
+        discovery_instance(root, 4245, "http://10.0.0.5:64342/stream")  # another machine
+        discovery_instance(root, 4246, "https://127.0.0.1:64342/stream")  # not the scheme an IDE's server speaks
+        discovery_instance(root, 4247, "http://127.0.0.1:70000/stream")  # no such port
+        discovery_instance(root, 4248, "http://127.0.0.1/stream")  # no port at all
+        discovery_instance(root, 4249, "ftp://127.0.0.1:64342/stream")
+        discovery_instance(root, 4250, "http://user:pw@127.0.0.1:64342/stream")  # credentials: not the IDE's own address
+        discovery_instance(root, 4252, "http://127.0.0.1:64342/stream", pid="4252")  # a pid that is not a number
+        discovery_instance(root, 4253, 42)  # a URL that is not a string
+
+        with settings_with_discovery(root), patch.object(ports, "_pid_alive", side_effect=lambda pid: pid != 9999):
+            urls = [instance.url for instance in ports._read_discovery_instances()]
+            assert urls == [good, on_localhost], urls
+            print(f"  {P} unreadable, no properties, a pid that is gone or no pid, no URL, another host,")
+            print(f"  {P}   another scheme, no port or none in range, credentials: all left out")
+            print(f"  {P} the IDE on localhost counts, as one on 127.0.0.1 does")
+            assert ports._candidate_urls() == [on_localhost, good], "by port"
+            print(f"  {P} with nothing else installed, the two are the candidates, and no default range")
+
+        # With nothing valid left, and no IDE configuration either, there is nothing to
+        # go by: the default port range.
+        stale = Path(tmp) / "stale"
+        discovery_instance(stale, 9999, "http://127.0.0.1:64399/stream")
+        (stale / "discovery" / "1-ide-instance.json").write_text("{not json", encoding="utf-8")
+        with settings_with_discovery(stale), patch.object(ports, "_pid_alive", return_value=False):
+            assert ports._read_discovery_instances() == []
+            assert ports._candidate_urls() == [f"http://127.0.0.1:{p}/stream" for p in range(64342, 64352)]
+            print(f"  {P} nothing valid and no IDE configuration: the default port range\n")
+
+
+# ── T89: with a port range given, or auto-discovery off, the files are not read ──
+async def test_t89_discovery_files_are_not_read_with_an_explicit_port_range():
+    print("T89: with an explicit port range, or auto-discovery off, the discovery files are left alone")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")
+        recent_config(root, "GoLand2026.3", [(svc, 10)])
+        moved = "http://127.0.0.1:64999/stream"  # the port a running GoLand took, outside any range here
+        discovery_instance(root, 4242, moved, projects=[svc])
+        configured = "http://127.0.0.1:64422/stream"
+
+        # A port range given explicitly is probed as it is, files or no files.
+        config = cache_config(tmp, autoDiscoverPorts=True, jetbrainsConfigDir=str(root), portCount=3)
+        with settings_from(config, **NO_ENV), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._candidate_urls() == [f"http://127.0.0.1:{p}/stream" for p in range(64342, 64345)]
+            assert ports._urls_of_ide("GoLand") == [configured], "the IDE's own endpoints: its configuration alone"
+            print(f"  {P} portCount given: that range, and nothing from the files")
+
+        # Auto-discovery switched off: the default range, and the same for the IDE's own endpoints.
+        config = cache_config(tmp, autoDiscoverPorts=False, jetbrainsConfigDir=str(root))
+        with settings_from(config, **NO_ENV), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._candidate_urls() == [f"http://127.0.0.1:{p}/stream" for p in range(64342, 64352)]
+            assert ports._urls_of_ide("GoLand") == [configured]
+            print(f"  {P} autoDiscoverPorts off: the default range, and nothing from the files")
+
+        # autoOpen's check before starting an IDE goes on as before in both modes: an IDE
+        # that has the project open on its configured port is routed to, not started
+        # again, and the port only its file names is not asked.
+        for changes in ({"portCount": 3}, {"autoDiscoverPorts": False}):
+            ide = StartableIde(64422, svc, tools=IDE_TOOLS)
+            with open_settings(root, tmp, **changes), patch.object(ports, "_pid_alive", return_value=True):
+                reset()
+                try:
+                    mock = serving(ide)
+                    ide.running = True
+                    assert await autoopen._route(str(svc)) == configured, changes
+                    assert ide.launches == [], changes
+                    asked = {call.args[0] for call in mock.post.call_args_list}
+                    assert configured in asked and moved not in asked, (changes, asked)
+                finally:
+                    reset()
+        print(f"  {P} the IDE has the project on its configured port: routed to, not started; the file's port not asked\n")
+
+
+# ── T90: a remote host is not given this machine's files; nothing to go by is the default range ──
+def test_t90_remote_host_and_nothing_to_go_by():
+    print("T90: a remote host is not given this machine's files; nothing to go by is the default range")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "config"
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")
+        discovery_instance(root, 4242, "http://127.0.0.1:64999/stream", projects=[_fake_path("svc")])
+
+        # A remote host: the files and the installed IDEs' configuration describe IDEs on
+        # this machine and say nothing about it: the default range, on that host.
+        remote = {"JBMCP_HOST": "10.0.0.5"}
+        remote_default = [f"http://10.0.0.5:{p}/stream" for p in range(64342, 64352)]
+        with settings_with_discovery(root, **remote), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._candidate_urls() == remote_default, ports._candidate_urls()
+            # The check before autoOpen is the IDE's own: it asks for the configured port there, as ever.
+            assert ports._urls_of_ide("GoLand") == ["http://10.0.0.5:64422/stream"]
+            print(f"  {P} a remote host: the default range there; this machine's files and configuration not applied")
+
+        # The same with this machine's IDE switched off: that is no reason to probe nothing there.
+        off_here = Path(tmp) / "off-here"
+        ide_config(off_here, "GoLand2026.3", enableMcpServer="false")
+        discovery_instance(off_here, 4242, None, projects=[_fake_path("svc")])
+        with settings_with_discovery(off_here, **remote), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._candidate_urls() == remote_default, ports._candidate_urls()
+            print(f"  {P} an IDE switched off here: the remote host still gets the default range")
+
+        # A remote host with nothing installed to go by: the default range, on that host.
+        empty = Path(tmp) / "empty"
+        discovery_instance(empty, 4242, "http://127.0.0.1:64999/stream")
+        with settings_with_discovery(empty, **remote), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._candidate_urls() == remote_default, ports._candidate_urls()
+            print(f"  {P} a remote host with nothing to go by: the default range, on that host")
+
+        # The other loopback family is this machine too: its files count, and a port put
+        # next to that host is bracketed as a URL needs.
+        with settings_with_discovery(root, JBMCP_HOST="::1"), patch.object(ports, "_pid_alive", return_value=True):
+            expected = ["http://[::1]:64422/stream", "http://127.0.0.1:64999/stream"]
+            assert ports._candidate_urls() == expected, ports._candidate_urls()
+            assert ports._urls_of_ide("GoLand") == expected
+            print(f"  {P} ::1 is this machine: the file's URL as written, the configured port as http://[::1]:...")
+
+        # An installed IDE with its MCP server switched off, running or not, is not nothing
+        # to go by: the range is not scanned in its place.
+        off = Path(tmp) / "off"
+        ide_config(off, "GoLand2026.3", enableMcpServer="false")
+        discovery_instance(off, 4242, None, projects=[_fake_path("svc")])  # running, server off: no URL
+        with settings_with_discovery(off), patch.object(ports, "_pid_alive", return_value=True):
+            assert ports._read_discovery_instances() == []
+            assert ports._candidate_ports() == []
+            # Its own check still asks the port its configuration gives, as it always did;
+            # that the server is switched off is what autoOpen reports before starting it.
+            assert ports._urls_of_ide("GoLand") == ["http://127.0.0.1:64422/stream"]
+            print(f"  {P} every IDE switched off: no port for discovery, and no default range in its place\n")
+
+
+# ── T91: a starting IDE is found on the port its discovery file comes to name ──
+async def test_t91_opening_follows_the_ide_into_its_discovery_file():
+    print("T91: a started IDE is found through the discovery file it writes while starting")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        recent_config(root, "GoLand2026.3", [(svc, 10)])
+        file = root / "discovery" / "4242-ide-instance.json"
+        taken = "http://127.0.0.1:64999/stream"  # outside the default range: only its file names it
+        configured = "http://127.0.0.1:64422/stream"
+
+        def writes_its_file():
+            discovery_instance(root, 4242, taken, projects=[svc])
+
+        # The IDE writes its file once it runs. Until then its port is in no file, and
+        # the wait for the project reads the files again every few seconds.
+        ide = StartableIde(64999, svc, tools=IDE_TOOLS, on_start=writes_its_file)
+        with (
+            open_settings(root, tmp),
+            patch.object(ports, "_pid_alive", return_value=True),
+            started_ide(ide),
+            open_timing(_OPEN_POLL_SECONDS=0.01, _OPEN_PORT_REREAD_SECONDS=0.01),
+        ):
+            assert ports._urls_of_ide("GoLand") == [configured]
+            assert await autoopen._resolve_route(str(svc)) == (taken, "GoLand")
+            assert ide.launches == [("GoLand", svc)]
+            assert ports._urls_of_ide("GoLand") == [configured, taken]
+            print(f"  {P} started; its file appeared while waiting, and it was found on the port it took")
+
+        # Running on such a port with the project open: reachable through it, and the
+        # check before starting anything finds it there, also when its file appears
+        # between the scan and that check, as it does for an IDE still starting.
+        ide = StartableIde(64999, svc, tools=IDE_TOOLS)
+        with open_settings(root, tmp), patch.object(ports, "_pid_alive", return_value=True), started_ide(ide):
+            ide.running = True
+            assert await autoopen._ide_reachable("GoLand") is True
+            file.unlink()
+            assert ports._urls_of_ide("GoLand") == [configured]
+            ide.on_probe = writes_its_file  # asked on its configured port first: the file is there by the check
+            assert await autoopen._resolve_route(str(svc)) == (taken, None)
+            assert ide.launches == [], "found, not started again"
+            print(f"  {P} running on such a port with the project open: routed to, and nothing started\n")
+
+
+# ── T92: path settings take ~, and an empty one stays empty ────────────────────
+def test_t92_path_settings_expand_the_home_directory():
+    print("T92: path settings take ~, and an empty one stays empty")
+    home = Path.home()
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = str(Path(tmp).resolve())  # a path given as it is
+        config = write_config(Path(tmp) / "config.json", {
+            "cachePath": "~/cache/routes.json",
+            "toolsCachePath": "~/cache/tools.json",
+            "defaultProject": "~/projects/svc",
+            "logFile": "~/logs/router.log",
+            "jetbrainsConfigDir": "~/jetbrains-config",
+            "ideForProject": {"~/projects/svc": "GoLand", plain: "PyCharm"},
+            "openCommands": {
+                "GoLand": ["~/bin/goland", "{project}", "--config", "~/goland.json"],
+                "PyCharm": ["/usr/bin/pycharm.sh", "~"],
+            },
+        })
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
+            assert settings.cache_path == home / "cache" / "routes.json"
+            assert settings.tools_cache_path == home / "cache" / "tools.json"
+            assert settings.default_project == str(home / "projects" / "svc")
+            assert settings.log_file == str(home / "logs" / "router.log")
+            assert settings.jetbrains_config_dir == str(home / "jetbrains-config")
+            assert settings.ide_for_project == {str(home / "projects" / "svc"): "GoLand", plain: "PyCharm"}
+            assert settings.open_commands == {
+                "GoLand": (str(home / "bin" / "goland"), "{project}", "--config", str(home / "goland.json")),
+                "PyCharm": ("/usr/bin/pycharm.sh", str(home)),
+            }
+            assert autoopen._launch_command("GoLand", Path(plain)) == [
+                str(home / "bin" / "goland"), plain, "--config", str(home / "goland.json")
+            ]
+            print(f"  {P} cachePath, toolsCachePath, defaultProject, logFile, jetbrainsConfigDir,")
+            print(f"  {P}   ideForProject's keys and openCommands' arguments; {{project}} and plain paths as they were")
+
+        # Empty stays empty: where a path is optional, it means "off".
+        write_config(config, {"logFile": "", "jetbrainsConfigDir": "", "defaultProject": ""})
+        with settings_from(config, **NO_ENV):
+            assert settings.log_file == "" and settings.jetbrains_config_dir == "" and settings.default_project == ""
+            print(f"  {P} \"\" stays \"\": logFile=\"\" is still no file logging")
+
+        # The environment's paths take ~ too.
+        env = NO_ENV | {
+            "JBMCP_DEFAULT_PROJECT": "~/from-env",
+            "JBMCP_LOG_FILE": "~/from-env.log",
+            "JBMCP_JETBRAINS_CONFIG_DIR": "~/from-env-jb",
+        }
+        with settings_from(config, **env):
+            assert settings.default_project == str(home / "from-env")
+            assert settings.log_file == str(home / "from-env.log")
+            assert settings.jetbrains_config_dir == str(home / "from-env-jb")
+            print(f"  {P} the same from the environment\n")

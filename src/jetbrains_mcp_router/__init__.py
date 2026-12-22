@@ -32,8 +32,9 @@ JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.lo
                          set to empty string to disable file logging
 JBMCP_CONFIG           Config file path    (default: ~/.jetbrains-mcp-router/config.json)
 JBMCP_DENY_TOOLS       Tool names to keep from the client, comma-separated (default: none)
-JBMCP_AUTO_DISCOVER_PORTS  1/true/yes/on: read the ports to probe from the installed IDEs'
-                            configuration instead of scanning the port range (default: off)
+JBMCP_AUTO_DISCOVER_PORTS  1/true/yes/on: take the ports to probe from the running IDEs'
+                            discovery files and the installed IDEs' configuration
+                            instead of scanning the port range (default: on)
 JBMCP_JETBRAINS_CONFIG_DIR  Directory that holds the IDEs' configuration, for port
                             auto-discovery (default: the platform's JetBrains directory)
 JBMCP_AUTO_OPEN            1/true/yes/on: start an IDE for a project that it opened
