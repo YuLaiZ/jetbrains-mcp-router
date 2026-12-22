@@ -91,6 +91,11 @@ def reset():
     server._listed_tools = frozenset()
     server._stand_in_listed = False
     autoopen._opening.clear()
+    autoopen._inflight_routes.clear()
+    autoopen._last_open_id.clear()
+    server._announcing.clear()
+    server._announced_open_id.clear()
+    server._pending_open_id.clear()
 
 def make_mock(seq):
     """seq: list of httpx.Response or Exception instances, returned/raised in order."""
@@ -1470,9 +1475,11 @@ async def test_t25_probe_states():
     not_found = make_json_resp({}, status=404, url=url)
     cases = [  # (label, canned replies in order, expected state)
         ("connection refused", [refused], State.NOT_MATCHED),
+        # An isError answer counts as a rejection only by what it says of the IDE's
+        # open projects (T82); this is the IDE's own word that it has not the project.
         (
             "IDE rejects projectPath",
-            [make_json_resp({"isError": True}, url=url)],
+            [make_json_resp(REJECT_PROJECT, url=url)],
             State.NOT_MATCHED,
         ),
         (
@@ -1516,7 +1523,7 @@ async def test_t25_probe_states():
         ("connect timeout after a stall", [connect_timeout], State.INDETERMINATE),
         (
             "IDE rejects projectPath after a stall",
-            [make_json_resp({"isError": True}, url=url)],
+            [make_json_resp(REJECT_PROJECT, url=url)],
             State.NOT_MATCHED,
         ),
         (
@@ -4680,3 +4687,493 @@ async def test_t81_protocol_version_is_settled_per_ide_and_session():
     assert ("tools/call", "c2") in events, events
     print(f"  {P} concurrent handshake: unconfirmed session is not exposed or able to clear a confirmed one\n")
 
+
+# ── T82: an isError answer is judged by the open projects it names ───────────
+async def test_t82_iserror_answer_is_judged_by_its_open_projects():
+    print("T82: an isError answer is judged by the open projects it names, not as a rejection")
+    reset()
+    url = "http://127.0.0.1:9943/stream"
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+    other = _fake_path("project_b")
+    State = probe.ProbeResult
+
+    def answer(structured=None, text=None):
+        """An isError answer carrying a structuredContent and a text block, where given."""
+        result = {"isError": True}
+        if structured is not None:
+            result["structuredContent"] = structured
+        if text is not None:
+            result["content"] = [{"type": "text", "text": text}]
+        return result
+
+    def listed(*projects):
+        return json.dumps({"projects": [{"path": p} for p in projects]})
+
+    rejected = "doesn't correspond to any open project."
+    unable = "Unable to determine the target project for the current MCP tool call."
+    empty = json.dumps({"projects": []})
+    cases = [  # (label, the IDE's answer, expected)
+        ("says the project corresponds to no open one, and lists the others",
+         answer(text=f"projectPath={project} {rejected}\nCurrently open projects: {listed(other)}"),
+         State.NOT_MATCHED),
+        ("says so where the list that follows cannot be read",
+         answer(text=f"{rejected}\nCurrently open projects: <none>"), State.NOT_MATCHED),
+        ("structuredContent.projects is an empty list",
+         answer(structured={"projects": []}), State.NOT_MATCHED),
+        ("the text's embedded list is an empty object",
+         answer(text=f"{unable}\nCurrently open projects: {empty}"), State.NOT_MATCHED),
+        ("the text's embedded list is an empty array",
+         answer(text=f"{unable}\nCurrently open projects: []"), State.NOT_MATCHED),
+        ("structuredContent.projects names other projects only",
+         answer(structured={"projects": [{"path": other}]}), State.NOT_MATCHED),
+        ("the text's embedded list names other projects only",
+         answer(text=f"{unable}\nCurrently open projects: {listed(other)}"), State.NOT_MATCHED),
+        ("an internal error, with no list at all",
+         answer(text="Indexing required"), State.INDETERMINATE),
+        ("an internal error, and a text that is no list",
+         answer(text="Cannot invoke Project.getComponent() because getProject() is null"),
+         State.INDETERMINATE),
+        ("no content and no structuredContent", answer(), State.INDETERMINATE),
+        ("a content that is no list", {"isError": True, "content": None}, State.INDETERMINATE),
+        ("a structuredContent that is no object", answer(structured="oops"), State.INDETERMINATE),
+        ("a structuredContent.projects that is no list",
+         answer(structured={"projects": None}), State.INDETERMINATE),
+        ("content blocks that carry no text",
+         {"isError": True, "content": [{"type": "image", "data": "..."}]}, State.INDETERMINATE),
+        ("structuredContent.projects lists the project, and the call failed all the same",
+         answer(structured={"projects": [{"path": project}]}), State.INDETERMINATE),
+        ("the text's embedded list names the project, and the call failed all the same",
+         answer(text=f"{unable}\nCurrently open projects: {listed(project, other)}"),
+         State.INDETERMINATE),
+        ("structuredContent.projects has entries, none of them a path",
+         answer(structured={"projects": [{"name": "idea"}, 7]}), State.INDETERMINATE),
+        ("structuredContent.projects names a path that is not a string",
+         answer(structured={"projects": [{"path": 1}]}), State.INDETERMINATE),
+        ("the text's embedded list has entries, none of them a path",
+         answer(text=f"{unable}\nCurrently open projects: {json.dumps({'projects': [{'name': 'idea'}]})}"),
+         State.INDETERMINATE),
+        ("structuredContent.projects cannot be read, the text's list names the project",
+         answer(structured={"projects": [{"name": "idea"}]},
+                text=f"{unable}\nCurrently open projects: {listed(project)}"),
+         State.INDETERMINATE),
+        ("structuredContent.projects is partially readable with an unparseable entry",
+         answer(structured={"projects": [{"path": other}, {"name": "project_a"}]}),
+         State.INDETERMINATE),
+    ]
+    for label, ide_answer, expected in cases:
+        transport._session_ids[url] = "s1"  # a session is held: no handshake, one request per probe
+        mock, box = make_mock([make_json_resp(ide_answer, url=url)])
+        transport._http = mock
+        state = await discover._project_matches_at(url, norm)
+        assert state is expected, f"{label}: expected {expected}, got {state}"
+        assert box[0] == 1, f"{label}: expected 1 request, got {box[0]}"
+        print(f"  {P} {label} -> {expected.name}")
+
+    # Asked about a path inside a project it has open, the IDE fails the call and
+    # lists the project's root: that is it having the project, not a rejection.
+    inside = str(Path(project) / "modules" / "core")
+    transport._session_ids[url] = "s1"
+    mock, box = make_mock([make_json_resp(answer(structured={"projects": [{"path": project}]}), url=url)])
+    transport._http = mock
+    state = await discover._project_matches_at(url, inside)
+    assert state is State.INDETERMINATE, f"a path inside a listed project: expected INDETERMINATE, got {state}"
+    assert box[0] == 1, f"a path inside a listed project: expected 1 request, got {box[0]}"
+    print(f"  {P} a path inside a project the list names -> INDETERMINATE")
+    # A list of entries that name no path is no list at all, as far as the router goes.
+    unreadable = {"isError": True, "structuredContent": {"projects": [{"name": "idea"}, 7]}}
+    assert discover._project_paths_from_result(unreadable) is None, "an unreadable list is no list"
+    partial = {"isError": True, "structuredContent": {"projects": [{"path": other}, {"name": "project_a"}]}}
+    assert discover._project_paths_from_result(partial) is None, "a partial list is not complete"
+    print(f"  {P} a list whose entries name no path -> None, as no list at all")
+
+    # Malformed successful get_repositories results (null, [], {}) must neither break
+    # discovery across candidates nor match an endpoint ahead of a healthy IDE.
+    old_start, old_count = settings.port_start, settings.port_count
+    bad_url = "http://127.0.0.1:9941/stream"
+    good_url = "http://127.0.0.1:9942/stream"
+    settings.port_start, settings.port_count = 9941, 2
+    try:
+        for bad_result in (None, [], {}):
+            reset()
+            transport._session_ids[bad_url] = "s1"
+            transport._session_ids[good_url] = "s2"
+
+            async def mixed_candidates(target_url, *, _bad=bad_result, **kw):
+                if target_url == bad_url:
+                    return make_json_resp(_bad, url=target_url)
+                await asyncio.sleep(0.01)
+                return make_json_resp(MATCH_OK, url=target_url)
+
+            mock = AsyncMock()
+            mock.post.side_effect = mixed_candidates
+            transport._http = mock
+            found = await discover._discover_ide(norm)
+            assert found == good_url, f"bad result {bad_result!r}: expected {good_url}, got {found}"
+        print(f"  {P} malformed get_repositories results (None, [], {{}}) do not break discovery or win")
+    finally:
+        settings.port_start, settings.port_count = old_start, old_count
+        reset()
+    print()
+
+
+# ── T83: calls for one project share the routing, and nothing else ───────────
+async def test_t83_calls_for_one_project_share_the_routing_alone():
+    print("T83: concurrent calls for one project share the routing, and nothing else")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")
+        ide = StartableIde(64422, svc, tools=IDE_TOOLS)
+        with open_settings(root, tmp), started_ide(ide):
+            ide.running = True  # the IDE is up and has the project; nothing is to be started
+            calls = 3
+            results = await asyncio.gather(*(
+                server.handle_call_tool("get_file_text_by_path", {"projectPath": str(svc)})
+                for _ in range(calls)
+            ))
+            assert all(result.is_error is False and len(result.content) == 1 for result in results), results
+            sent = [rpc["params"]["name"] for _, rpc in ide.requests if rpc["method"] == "tools/call"]
+            assert sent.count("get_repositories") == 1, f"one probe for all the calls, got {sent}"
+            assert sent.count("get_file_text_by_path") == calls, f"each call goes through, got {sent}"
+            handshakes = sum(1 for _, rpc in ide.requests if rpc["method"] == "initialize")
+            assert handshakes == 1, f"one handshake for all the calls, got {handshakes}"
+            assert autoopen._inflight_routes == {}, "the routing is forgotten once it is over"
+            print(f"  {P} {calls} calls: one handshake and one probe, then {calls} tool calls of their own")
+    reset()
+
+# ── T84: a waiter that gives up leaves the others their result ──────────────
+async def test_t84_a_waiter_giving_up_leaves_the_others_their_result():
+    print("T84: a waiter that gives up leaves the others their result; the last one to go calls the shared task off")
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+    url = "http://127.0.0.1:9943/stream"
+    old_start, old_count, old_cache_path = settings.port_start, settings.port_count, settings.cache_path
+    settings.port_start, settings.port_count = 9943, 1
+    with tempfile.TemporaryDirectory() as tmp:
+        settings.cache_path = Path(tmp) / "cache.json"
+        try:
+            # The probe waits for the test, so that the waiters can be seen waiting.
+            def held_probe():
+                """A post for the IDE client that reports the probe and holds it until let go."""
+                probed, let_go, called_off = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                async def post(target_url, **kw):
+                    probed.set()
+                    try:
+                        await let_go.wait()
+                    except asyncio.CancelledError:
+                        called_off.set()
+                        raise
+                    return make_json_resp(MATCH_OK, url=target_url)
+
+                return post, probed, let_go, called_off
+
+            transport._session_ids[url] = "s1"  # the handshake is done with: one probe per routing
+            post, probed, let_go, _ = held_probe()
+            mock = AsyncMock()
+            mock.post.side_effect = post
+            transport._http = mock
+            first = asyncio.ensure_future(autoopen._resolve_route(project))
+            second = asyncio.ensure_future(autoopen._resolve_route(project))
+            await asyncio.wait_for(probed.wait(), 5)
+            assert list(autoopen._inflight_routes) == [norm], autoopen._inflight_routes
+            assert mock.post.call_count == 1, f"both wait on one probe, got {mock.post.call_count}"
+
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert norm in autoopen._inflight_routes, "one waiter is left: the probe goes on"
+            let_go.set()
+            assert await asyncio.wait_for(second, 5) == (url, None)
+            assert autoopen._inflight_routes == {}, "the routing is forgotten once it is over"
+            assert cache._route_cache[norm] == url
+            assert mock.post.call_count == 1, "nothing was probed again for the second waiter"
+            print(f"  {P} one of two waiters cancelled: the other got the route from the one probe")
+
+            # Now the last one gives up as well: the shared probe is called off rather
+            # than left to finish for nobody, and nothing is routed or kept.
+            other = _fake_path("project_b")
+            other_norm = cache._norm(other)
+            post, probed, _, called_off = held_probe()
+            mock = AsyncMock()
+            mock.post.side_effect = post
+            transport._http = mock
+            third = asyncio.ensure_future(autoopen._resolve_route(other))
+            fourth = asyncio.ensure_future(autoopen._resolve_route(other))
+            await asyncio.wait_for(probed.wait(), 5)
+            third.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await third
+            assert other_norm in autoopen._inflight_routes, "one waiter is left: the probe goes on"
+            assert not called_off.is_set()
+            fourth.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await fourth
+            await asyncio.wait_for(called_off.wait(), 5)
+            assert autoopen._inflight_routes == {}, "the shared routing is forgotten with its last waiter"
+            assert other_norm not in cache._route_cache
+            print(f"  {P} the last waiter gone: the shared probe is called off, nothing routed or kept")
+
+            # The same for an opening: the last caller to give up calls it off, so that
+            # no router task goes on waiting for an IDE that nobody asks for any more.
+            with tempfile.TemporaryDirectory() as opened:
+                svc = service_project(opened)
+                root = Path(opened) / "config"
+                recent_config(root, "GoLand2026.3", [(svc, 10)])
+                ide = StartableIde(64422, svc, tools=IDE_TOOLS, opens="stall")
+                with (
+                    open_settings(root, opened, openTimeout=30),
+                    started_ide(ide),
+                    open_timing(_OPEN_POLL_SECONDS=0.01),
+                ):
+                    openings = [
+                        asyncio.ensure_future(autoopen._open_project("GoLand", svc)) for _ in range(2)
+                    ]
+                    await asyncio.sleep(0.05)  # let both share the opening, and the IDE start
+                    assert ide.launches == [("GoLand", svc)], "one start for both callers"
+                    openings[0].cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await openings[0]
+                    assert len(autoopen._opening) == 1, "one caller is left: the opening goes on"
+                    openings[1].cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await openings[1]
+                    await asyncio.sleep(0.05)  # the time the opening would have polled in
+                    assert ide.launches == [("GoLand", svc)], "nothing was started again"
+                    assert autoopen._opening == {}, "the opening is called off once nobody waits for it"
+                    print(f"  {P} an opening too: called off with its last waiter, the IDE started once")
+
+            # A shared task that is done, its done-callback not run yet in this very
+            # tick, is not joined: a caller coming in now starts afresh, and gets
+            # neither the result nor the failure of the one before.
+            async def finished():
+                return "the result of before"
+
+            async def failed():
+                raise RuntimeError("the failure of before")
+
+            async def fresh():
+                return "started afresh"
+
+            done = asyncio.ensure_future(finished())
+            await done
+            assert await autoopen._wait_shared({"k": autoopen._Shared(done)}, "k", fresh) == "started afresh"
+            print(f"  {P} a shared task that is done is not joined again: started afresh")
+            broken = asyncio.ensure_future(failed())
+            with pytest.raises(RuntimeError):
+                await broken
+            assert await autoopen._wait_shared({"k": autoopen._Shared(broken)}, "k", fresh) == "started afresh"
+            print(f"  {P} nor one that failed: its failure is not handed out again")
+            print()
+        finally:
+            settings.port_start, settings.port_count, settings.cache_path = old_start, old_count, old_cache_path
+            reset()
+
+
+# ── T85: callers that shared an opening are told of the new tools once ───────
+async def test_t85_shared_opening_tells_the_client_once():
+    print("T85: callers that shared one opening each note the indexing, and the client is told once")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        recent_config(root, "GoLand2026.3", [(svc, 10)])
+        ide = StartableIde(64422, svc, tools=IDE_TOOLS)
+        session = _Session()
+        with open_settings(root, tmp), started_ide(ide):
+            results = await asyncio.gather(*(
+                server.handle_call_tool(
+                    "get_file_text_by_path", {"projectPath": str(svc)}, session=session
+                )
+                for _ in range(2)
+            ))
+            assert ide.launches == [("GoLand", svc)], "one opening for both calls"
+            for result in results:
+                assert result.is_error is False and len(result.content) == 2, result
+                assert "GoLand" in result.content[1].text and "indexing" in result.content[1].text, result
+            print(f"  {P} both callers got their result, each with the note of its own")
+            assert session.told == [], "the result does not wait for the announcement"
+            await finish_background()
+            assert session.told == ["tools/list_changed"], session.told
+            listings = [rpc for _, rpc in ide.requests if rpc["method"] == "tools/list"]
+            assert len(listings) == 1, f"one refresh of the list for the session, got {len(listings)}"
+            print(f"  {P} one tools/list refresh in the background, one tools/list_changed to the session")
+
+            # Another session is told by a refresh of its own, the notice going to the
+            # session handed in; one already running for a session and an IDE is not
+            # started again.
+            ide.tools = [*IDE_TOOLS, {"name": "get_run_context", "inputSchema": {"type": "object"}}]
+            ide_url = f"http://127.0.0.1:{ide.port}/stream"
+            one, two = _Session(), _Session()
+            server._announce_in_background(one, ide_url)
+            server._announce_in_background(two, ide_url)
+            server._announce_in_background(two, ide_url)
+            await finish_background()
+            assert one.told == ["tools/list_changed"], one.told
+            assert two.told == ["tools/list_changed"], two.told
+            listings = [rpc for _, rpc in ide.requests if rpc["method"] == "tools/list"]
+            assert len(listings) == 3, f"one refresh per session, not per call: {len(listings)}"
+            assert server._announcing == {}, "the refreshes are forgotten once they are done"
+            print(f"  {P} a second session: a refresh and a notice of its own; a running one is not restarted")
+
+            # Two IDEs ready one after the other, for calls of the same session: the
+            # second is not taken for the first, and each has the list refreshed for it.
+            other_url = f"http://127.0.0.1:{ide.port + 1}/stream"
+            server._announce_in_background(two, ide_url)
+            server._announce_in_background(two, other_url)
+            assert len(server._announcing) == 2, "the second IDE's refresh was dropped for the first's"
+            await finish_background()
+            listings = [rpc for _, rpc in ide.requests if rpc["method"] == "tools/list"]
+            assert len(listings) == 5, f"a refresh for each IDE, not one per session: {len(listings)}"
+            assert server._announcing == {}, "the refreshes are forgotten once they are done"
+            print(f"  {P} one session, two IDEs ready: a refresh for each, neither dropped")
+
+        # Staggered completion of two calls that shared one opening still refreshes the
+        # list only once, even after the first refresh has already finished and been
+        # removed from _announcing.
+        with tempfile.TemporaryDirectory() as tmp2:
+            reset()
+            svc2 = service_project(tmp2)
+            root2 = Path(tmp2) / "config"
+            recent_config(root2, "GoLand2026.3", [(svc2, 10)])
+            ide2 = StartableIde(64422, svc2, tools=IDE_TOOLS)
+            session2 = _Session()
+            second_started = asyncio.Event()
+            release_second = asyncio.Event()
+            orig_post = ide2.post
+            tool_calls = 0
+
+            async def staggered_post(target_url, **kw):
+                nonlocal tool_calls
+                rpc = kw["json"]
+                if rpc["method"] == "tools/call" and rpc["params"]["name"] != "get_repositories":
+                    tool_calls += 1
+                    if tool_calls == 2:
+                        second_started.set()
+                        await release_second.wait()
+                return await orig_post(target_url, **kw)
+
+            ide2.post = staggered_post
+            with open_settings(root2, tmp2), started_ide(ide2):
+                first = asyncio.ensure_future(
+                    server.handle_call_tool(
+                        "get_file_text_by_path", {"projectPath": str(svc2)}, session=session2
+                    )
+                )
+                second = asyncio.ensure_future(
+                    server.handle_call_tool(
+                        "get_file_text_by_path", {"projectPath": str(svc2)}, session=session2
+                    )
+                )
+                await first
+                await second_started.wait()
+                await finish_background()
+                assert server._announcing == {}, server._announcing
+                release_second.set()
+                await second
+                await finish_background()
+                assert ide2.launches == [("GoLand", svc2)], ide2.launches
+                listings = [rpc for _, rpc in ide2.requests if rpc["method"] == "tools/list"]
+                assert len(listings) == 1, f"expected 1 refresh for staggered shared opening, got {len(listings)}"
+                print(f"  {P} staggered completion after one opening: still only one background refresh")
+
+                # Interleaved open IDs (1 -> 2 -> 1 -> 2) never regress and only refresh twice.
+                ide2_url = f"http://127.0.0.1:{ide2.port}/stream"
+                seq_session = _Session()
+                before_count = len([rpc for _, rpc in ide2.requests if rpc["method"] == "tools/list"])
+                for oid in (1, 2, 1, 2):
+                    server._announce_in_background(seq_session, ide2_url, open_id=oid)
+                    await finish_background()
+                after_count = len([rpc for _, rpc in ide2.requests if rpc["method"] == "tools/list"])
+                assert after_count - before_count == 2, f"expected 2 refreshes for 1->2->1->2, got {after_count - before_count}"
+                assert server._announced_open_id[(seq_session, ide2_url)] == 2
+                print(f"  {P} interleaved open IDs 1->2->1->2: only two refreshes, no regression")
+
+                # A newer open ID (4) arriving while open ID 3's refresh is still running
+                # triggers exactly one follow-up refresh once 3 finishes.
+                list_started = asyncio.Event()
+                release_list = asyncio.Event()
+                orig_side_effect = transport._http.post.side_effect
+                list_hits = 0
+
+                async def blocking_list_post(target_url, **kw):
+                    nonlocal list_hits
+                    if kw["json"]["method"] == "tools/list":
+                        list_hits += 1
+                        if list_hits == 1:
+                            list_started.set()
+                            await release_list.wait()
+                    return await orig_side_effect(target_url, **kw)
+
+                transport._http.post.side_effect = blocking_list_post
+                server._announce_in_background(seq_session, ide2_url, open_id=3)
+                await asyncio.wait_for(list_started.wait(), timeout=5.0)
+                server._announce_in_background(seq_session, ide2_url, open_id=4)
+                assert server._pending_open_id[(seq_session, ide2_url)] == 4
+                release_list.set()
+                await finish_background()
+                assert list_hits == 2, f"expected follow-up refresh for open_id=4, got {list_hits}"
+                assert server._announced_open_id[(seq_session, ide2_url)] == 4
+                assert (seq_session, ide2_url) not in server._pending_open_id
+                print(f"  {P} overlapping open IDs 3 then 4: follow-up refresh runs once 3 finishes")
+    print()
+
+
+# ── T86: a known IDE that does not answer holds up nobody ────────────────────
+async def test_t86_busy_known_ide_does_not_hold_up_another_with_the_project():
+    print("T86: a known IDE that does not answer holds up neither the other IDEs nor the call")
+    project = _fake_path("project_a")
+    old_start, old_count, old_cache_path = settings.port_start, settings.port_count, settings.cache_path
+    settings.port_start, settings.port_count = 9942, 2  # 9942 is known and stuck; 9943 has the project
+    stuck_url = "http://127.0.0.1:9942/stream"
+    match_url = "http://127.0.0.1:9943/stream"
+
+    def answering(stuck):
+        """A post for the IDE client: 9943 shakes hands and has the project; the known 9942 is ``stuck``."""
+
+        async def post(target_url, **kw):
+            rpc = kw["json"]
+            if target_url == match_url:  # not met before: it shakes hands, then has the project
+                if rpc["method"] == "initialize":
+                    return make_init_resp(url=target_url)
+                if rpc["method"] == "notifications/initialized":
+                    return make_notif_resp(url=target_url)
+                return make_json_resp(MATCH_OK, url=target_url)
+            if stuck == "stall":
+                raise httpx.ReadTimeout("stalled", request=req(9942))
+            await asyncio.sleep(3600)  # the connection is made, and no answer comes
+
+        return post
+
+    with tempfile.TemporaryDirectory() as tmp:
+        settings.cache_path = Path(tmp) / "cache.json"
+        try:
+            for label, budget, timeout, stuck in (
+                ("stalls, within the probe timeout", 5.0, 0.05, "stall"),
+                ("stalls, with the probe timeout off", 5.0, None, "stall"),
+                ("stalls, with the probe budget off", None, 0.05, "stall"),
+                ("takes the connection and never answers, both off", None, None, "hang"),
+            ):
+                reset()
+                transport._session_ids[stuck_url] = "s1"  # a session is held there: a known IDE
+
+                mock = AsyncMock()
+                mock.post.side_effect = answering(stuck)
+                transport._http = mock
+                with probe_timing(budget=budget, timeout=timeout):
+                    started = time.monotonic()
+                    result_url = await asyncio.wait_for(autoopen._route(project), 5)
+                    elapsed = time.monotonic() - started
+                assert result_url == match_url, (label, result_url)
+                assert elapsed < 2.0, (label, f"{elapsed:.2f}s, with a budget of {budget}s or none at all")
+                asked = [call.args[0] for call in mock.post.call_args_list]
+                assert asked[0] == stuck_url, (label, "the known IDE is asked first")
+                assert stuck_url in asked, (label, "the known IDE was not probed")
+                print(
+                    f"  {P} {label}: routed to the other IDE after {elapsed * 1000:.0f}ms, "
+                    f"the known one asked {asked.count(stuck_url)}x"
+                )
+            print()
+        finally:
+            settings.port_start, settings.port_count, settings.cache_path = old_start, old_count, old_cache_path
+            reset()

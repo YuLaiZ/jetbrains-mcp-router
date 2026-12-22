@@ -305,6 +305,7 @@ async def handle_call_tool(
     read_timeout = _resolve_tool_read_timeout(name, args)
 
     url, opened_in = await autoopen._resolve_route(resolved)
+    open_id = autoopen._last_open_id.get(url) if opened_in is not None else None
     log.info("tool=%s → %s (project: %s)", name, url, resolved)
     result = await _post(
         url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
@@ -326,7 +327,7 @@ async def handle_call_tool(
         # In the background, so that the result is not held up for it. The session
         # is taken here and handed over: the task must not depend on inheriting the
         # session of the call that started it.
-        _run_in_background(_announce_tools_if_changed(session))
+        _announce_in_background(session, url, open_id=open_id)
     return call_result
 
 
@@ -372,13 +373,59 @@ server = Server(
 )
 
 
-_background: set[asyncio.Task[None]] = set()  # keeps such tasks alive until they end
+_background: set[asyncio.Task[Any]] = set()  # keeps such tasks alive until they end
+_announcing: dict[tuple[ServerSession | None, str], asyncio.Task[bool]] = {}  # (session, IDE URL) → its refresh of the list, while it runs
+_announced_open_id: dict[tuple[ServerSession | None, str], int] = {}  # (session, IDE URL) → latest auto-open already announced
+_pending_open_id: dict[tuple[ServerSession | None, str], int] = {}  # (session, IDE URL) → newer auto-open waiting on a running refresh
 
 
-def _run_in_background(work: Coroutine[Any, Any, None]) -> None:
+def _run_in_background(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
     task = asyncio.ensure_future(work)
     _background.add(task)
     task.add_done_callback(_background.discard)
+    return task
+
+
+def _forget_announcing(key: tuple[ServerSession | None, str], task: asyncio.Task[bool]) -> None:
+    if _announcing.get(key) is task:
+        del _announcing[key]
+    if task.cancelled():
+        _pending_open_id.pop(key, None)
+        return
+    pending = _pending_open_id.pop(key, None)
+    if pending is not None and pending > _announced_open_id.get(key, 0):
+        session, url = key
+        _announce_in_background(session, url, open_id=pending)
+
+
+def _announce_in_background(
+    session: ServerSession | None, url: str, *, open_id: int | None = None
+) -> None:
+    """Tell ``session`` in the background that the tool list may have changed, once per opening.
+
+    Calls that waited on one opening of a project (autoopen._resolve_route()) all
+    come back with the IDE it started, and each would otherwise refresh the list
+    for the session on its own. When ``open_id`` is given, the same session and IDE
+    skip any call from that opening or an older one, even after the first refresh has
+    finished. If a newer opening arrives while a refresh is already running, its
+    sequence number is kept and one follow-up refresh runs once the current one ends
+    (unless it was cancelled). Another session, or the same session with another IDE,
+    gets a refresh of its own, as the notice goes to the session handed in and
+    nowhere else.
+    """
+    key = (session, url)
+    if open_id is not None and open_id <= _announced_open_id.get(key, 0):
+        return
+    running = _announcing.get(key)
+    if running is not None and not running.done():
+        if open_id is not None and open_id > _pending_open_id.get(key, 0):
+            _pending_open_id[key] = open_id
+        return
+    if open_id is not None:
+        _announced_open_id[key] = open_id
+    task = _run_in_background(_announce_tools_if_changed(session))
+    _announcing[key] = task
+    task.add_done_callback(lambda done: _forget_announcing(key, done))
 
 
 async def _cancel_background() -> None:
@@ -420,7 +467,6 @@ async def _announce_tools_if_changed(session: ServerSession | None) -> bool:
     except Exception as exc:
         log.debug("Could not announce a tool list change: %s", exc)
     return False
-
 
 
 

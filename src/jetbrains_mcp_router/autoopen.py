@@ -6,7 +6,9 @@ import asyncio
 import logging
 import subprocess
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TypeVar
 
 from . import cache, transport
 from .cache import _norm, _store_route
@@ -24,6 +26,8 @@ from .settings import settings
 from .transport import _initialize
 
 log = logging.getLogger("jetbrains-mcp-router")
+
+_T = TypeVar("_T")
 
 
 class IdeOpenError(RuntimeError):
@@ -187,12 +191,17 @@ async def _wait_for_project(product: str, project_root: Path) -> str:
         await asyncio.sleep(min(_OPEN_POLL_SECONDS, deadline - time.monotonic()))
 
 
+_open_seq = 0
+_last_open_id: dict[str, int] = {}  # IDE URL → sequence number of the latest auto-open
+
+
 async def _start_and_wait(product: str, project_root: Path) -> str:
     """Start the IDE, wait until it has ``project_root`` open, and let it settle.
 
     The settle time is optional. It gives the IDE a moment to load the project before
     the first call goes through; it is no promise that indexing is done.
     """
+    global _open_seq
     try:
         await asyncio.to_thread(_launch_ide, product, project_root)
     except OSError as exc:
@@ -204,16 +213,70 @@ async def _start_and_wait(product: str, project_root: Path) -> str:
             product, settings.open_settle_seconds,
         )
         await asyncio.sleep(settings.open_settle_seconds)
+    _open_seq += 1
+    _last_open_id[url] = _open_seq
     return url
 
 
-_opening: dict[str, asyncio.Task[str]] = {}  # normalised project root → its opening in progress
+class _Shared:
+    """A task that callers wait on together, and how many of them still do.
+
+    The count is what lets the last of them let go of the task, see _wait_shared().
+    """
+
+    def __init__(self, task: asyncio.Task) -> None:
+        self.task = task
+        self.waiting = 0
 
 
-def _forget_opening(key: str, opening: asyncio.Task[str]) -> None:
-    _opening.pop(key, None)
-    if not opening.cancelled():
-        opening.exception()  # seen here, so a result nobody waited for is not reported
+def _forget_shared(
+    shared_by: dict[str, _Shared], key: str, shared: _Shared, task: asyncio.Task
+) -> None:
+    """Forget ``task`` under ``key`` once it is done, and see its exception if no waiter did.
+
+    Only the entry that holds this very task is forgotten: by the time a task is done,
+    its last waiter may have given up on it and a new task may have taken its place.
+    """
+    if shared_by.get(key) is shared:
+        del shared_by[key]
+    if not task.cancelled():
+        task.exception()  # seen here, so a failure nobody waited for is not reported
+
+
+async def _wait_shared(
+    shared_by: dict[str, _Shared], key: str, start: Callable[[], Awaitable[_T]]
+) -> _T:
+    """Wait for what ``start`` does for ``key``, once for all who ask while it runs.
+
+    The first caller starts the task and puts it under ``key``; callers coming in
+    meanwhile wait on that one. Each waits behind a shield, so that a caller which
+    gives up leaves the others their result. A task that nobody waits for any more
+    is cancelled: with the probe budget off it would otherwise go on probing, or
+    wait for an IDE to open the project, for callers that are gone.
+    """
+    shared = shared_by.get(key)
+    if shared is None or shared.task.done():
+        # A task that is done, its done-callback not run yet in this very tick, is
+        # not joined: that would hand out the finished or failed result of the
+        # routing before, where one is to begin afresh.
+        task = asyncio.ensure_future(start())
+        shared = _Shared(task)
+        shared_by[key] = shared
+        task.add_done_callback(lambda done: _forget_shared(shared_by, key, shared, done))
+    shared.waiting += 1
+    try:
+        return await asyncio.shield(shared.task)
+    finally:
+        shared.waiting -= 1
+        if shared.waiting <= 0 and not shared.task.done():
+            # Forgotten before it is cancelled, so that a caller coming in now
+            # starts afresh instead of joining a task that is on its way out.
+            if shared_by.get(key) is shared:
+                del shared_by[key]
+            shared.task.cancel()
+
+
+_opening: dict[str, _Shared] = {}  # normalised project root → its opening in progress
 
 
 async def _open_project(product: str, project_root: Path) -> str:
@@ -221,16 +284,14 @@ async def _open_project(product: str, project_root: Path) -> str:
 
     Within this router process every caller that gets here while an opening is under
     way waits on that one, so the IDE is started once and all of them get its result.
-    Across processes nothing is shared: the IDE itself makes little of a repeated
-    request to open a project it is already opening.
+    A caller that gives up does not end the opening for the others; only when the
+    last one does is the opening called off (see _wait_shared()). Across processes
+    nothing is shared: the IDE itself makes little of a repeated request to open a
+    project it is already opening.
     """
-    key = _norm(str(project_root))
-    opening = _opening.get(key)
-    if opening is None:
-        opening = asyncio.ensure_future(_start_and_wait(product, project_root))
-        _opening[key] = opening
-        opening.add_done_callback(lambda done: _forget_opening(key, done))
-    return await opening
+    return await _wait_shared(
+        _opening, _norm(str(project_root)), lambda: _start_and_wait(product, project_root)
+    )
 
 
 async def _open_if_possible(recent: list[_RecentProject]) -> tuple[str | None, str | None]:
@@ -283,7 +344,24 @@ def _no_ide_error(project_path: str, recent: list[_RecentProject]) -> RuntimeErr
     return RuntimeError(message)
 
 
+_inflight_routes: dict[str, _Shared] = {}  # normalised project path → its routing in progress
+
+
 async def _resolve_route(project_path: str) -> tuple[str, str | None]:
+    """Route ``project_path`` once for all the calls asking at the same time.
+
+    Calls for the same project that come in while one routing is under way wait on
+    that one (see _wait_shared()), so that the ports are probed once and not once
+    per call, and an IDE is started once. The result is the same for all of them,
+    as _resolve_route_alone() gives it; what each call then sends to the IDE is its
+    own and goes through as ever.
+    """
+    return await _wait_shared(
+        _inflight_routes, _norm(project_path), lambda: _resolve_route_alone(project_path)
+    )
+
+
+async def _resolve_route_alone(project_path: str) -> tuple[str, str | None]:
     """Route ``project_path``: return its IDE's URL, and the IDE started for it, if any.
 
     The second value is set only when no IDE had the project open and this call had it
@@ -329,6 +407,3 @@ async def _route(project_path: str) -> str:
     """Return the IDE URL for ``project_path``, using the cache when valid."""
     url, _ = await _resolve_route(project_path)
     return url
-
-
-

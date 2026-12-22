@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from . import probe, transport
@@ -31,7 +32,7 @@ def _append_project_path(paths: list[str], repo: Any) -> None:
     if not isinstance(repo, dict):
         return
     path = repo.get("path") or repo.get("projectPath") or repo.get("rootPath") or ""
-    if path:
+    if isinstance(path, str) and path:
         paths.append(_norm(path))
 
 
@@ -66,21 +67,56 @@ def _parse_project_paths_json(text: str) -> Any:
         return None
 
 
-def _project_paths_from_result(result: dict[str, Any]) -> list[str]:
-    paths: list[str] = []
+def _project_paths_from_result(result: dict[str, Any]) -> list[str] | None:
+    """The open-project paths an answer carries, or ``None`` when it carries no list.
 
-    struct = result.get("structuredContent") or {}
-    if "projects" in struct:
-        _append_project_paths(paths, struct)
-        return paths
-
-    for item in result.get("content", []):
-        if item.get("type") != "text":
+    ``[]`` is a list the IDE gave that happens to be empty: no project is open there.
+    ``None`` is no list at all, which is what an error of the IDE's own looks like, and
+    an answer the router cannot read. Newer IDE builds use ``structuredContent.projects``;
+    some embed the same JSON after the ``Currently open projects:`` marker in
+    ``content[0].text``. A list, or an object holding one as ``projects``, counts from
+    wherever it comes; anything else does not.
+    """
+    found: list[Any] = [result.get("structuredContent")]
+    content = result.get("content")
+    for item in content if isinstance(content, list) else []:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            found.append(_parse_project_paths_json(item["text"]))
+    for data in found:
+        listed = data.get("projects") if isinstance(data, dict) else data
+        if not isinstance(listed, list):
             continue
-        data = _parse_project_paths_json(item["text"])
-        if data is not None:
-            _append_project_paths(paths, data)
-    return paths
+        paths: list[str] = []
+        _append_project_paths(paths, data)
+        # Only an empty list or a list whose every entry parses as a path is complete
+        # enough to rule the target project out; a partial list skips ahead to the next
+        # block, and yields None if no complete list is found.
+        if len(paths) == len(listed):
+            return paths
+    return None
+
+
+def _names_project(open_projects: list[str], project_path: str) -> bool:
+    """Whether ``open_projects`` names ``project_path`` or a directory holding it.
+
+    Asked about a path inside a project it has open, the IDE fails the call and
+    lists the project's root: that is the IDE having the project, not rejecting
+    the path. The paths on both sides are normalised, as the list was on its way in.
+    """
+    norm = _norm(project_path)
+    if norm in open_projects:
+        return True
+    try:
+        target = Path(norm)
+    except (OSError, ValueError):
+        return False
+    for opened in open_projects:
+        try:
+            if target.is_relative_to(Path(opened)):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 async def _project_paths_at(url: str) -> list[str]:
@@ -93,13 +129,27 @@ async def _project_paths_at(url: str) -> list[str]:
     """
     try:
         result = await _post(url, "tools/call", {"name": "get_repositories", "arguments": {}})
-        return _project_paths_from_result(result)
+        return _project_paths_from_result(result) or []
     except (ConnectionError, TimeoutError) as exc:
         log.debug("get_repositories at %s unreachable: %s", url, exc)
         return []
     except Exception as exc:
         log.warning("get_repositories at %s failed unexpectedly: %s", url, exc)
         return []
+
+
+def _text_of(result: dict[str, Any]) -> str:
+    """The text blocks of an answer, joined; an error text is read from here."""
+    content = result.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        item["text"]
+        for item in content
+        if isinstance(item, dict)
+        and item.get("type") == "text"
+        and isinstance(item.get("text"), str)
+    )
 
 
 async def _project_matches_at(
@@ -120,6 +170,11 @@ async def _project_matches_at(
     same rules: a port that cannot be connected to, or that is not an MCP server's,
     does not route the project, and an IDE that is known to be there and does not
     answer as itself for the moment may still have it open.
+
+    An ``isError`` answer is judged by what it says of the IDE's open projects, not
+    as a rejection of ``project_path``: one that lists the project, or that names no
+    list the router can read, leaves the question open the way a timeout does. Only
+    the IDE's own word that the project is not open, or a list without it, settles it.
     """
     # Whether the router holds a session with the port is read before the request: a
     # request that finds the session gone forgets it (see transport._clear_session),
@@ -151,16 +206,48 @@ async def _project_matches_at(
         log.warning("get_repositories at %s failed unexpectedly: %s", url, exc)
         return ProbeResult.NOT_MATCHED
 
+    if not isinstance(result, dict):
+        log.debug("get_repositories at %s returned non-object result: %r", url, result)
+        return ProbeResult.INDETERMINATE
+
     if result.get("isError") is True:
         open_projects = _project_paths_from_result(result)
-        if open_projects:
-            log.debug(
-                "IDE at %s rejected project %s; open projects: %s",
-                url,
-                project_path,
-                open_projects,
-            )
-        return ProbeResult.NOT_MATCHED
+        if open_projects is not None:
+            if _names_project(open_projects, project_path):
+                # The IDE lists the project and failed all the same: it has the
+                # project open and could not say so. Not a match, and no proof of
+                # anything else either.
+                log.debug(
+                    "get_repositories at %s failed although it has project %s open",
+                    url, project_path,
+                )
+                return ProbeResult.INDETERMINATE
+            # A list that does not name the project, empty or not: it is not open here.
+            if open_projects:
+                log.debug(
+                    "IDE at %s rejected project %s; open projects: %s",
+                    url,
+                    project_path,
+                    open_projects,
+                )
+            return ProbeResult.NOT_MATCHED
+        text = _text_of(result)
+        if "doesn't correspond to any open project" in text:
+            # The IDE says so itself, where its list could not be read.
+            log.debug("IDE at %s rejected project %s: %s", url, project_path, text)
+            return ProbeResult.NOT_MATCHED
+        # No list to go by, and the IDE does not say the project is closed: an
+        # error of its own. It may well have the project open.
+        log.debug(
+            "get_repositories at %s failed without naming its open projects: %s",
+            url, text or result,
+        )
+        return ProbeResult.INDETERMINATE
+    has_content = isinstance(result.get("content"), list)
+    has_structured = isinstance(result.get("structuredContent"), dict)
+    if not has_content and not has_structured and result.get("isError") is not False:
+        log.debug("get_repositories at %s returned incomplete tool result: %r", url, result)
+        return ProbeResult.INDETERMINATE
     return ProbeResult.MATCHED
 
 
@@ -237,10 +324,26 @@ async def _probe_project(
         await asyncio.sleep(pause)
 
 
+def _probe_order(ports: list[int]) -> list[int]:
+    """The ports in the order their probes are started: the known IDEs first.
+
+    A port the router holds a session with has an IDE behind it for sure, so it is
+    asked before the rest, which keep their order (a stable sort). Every port is
+    probed all the same, at once (see _discover_ide): the order decides which probe
+    goes first, and where a port that an IDE's own records name would go, never
+    which probes wait for which.
+    """
+    return sorted(ports, key=lambda port: _stream_url(port) not in transport._session_ids)
+
+
 async def _discover_ide(project_path: str) -> str | None:
     """Concurrently probe all candidate ports; return the URL that owns the project.
 
-    Probing stops as soon as one IDE matches. Returns ``None`` only when every port
+    Every candidate is probed at once, the known IDEs first (see _probe_order), and
+    all share one deadline: the probe budget, counted from here. Probing stops as
+    soon as one IDE matches, whatever the others are doing, so that an IDE which is
+    busy, or one that does not answer at all while the probe timeout is off, holds
+    nobody up and is cancelled with the rest. Returns ``None`` only when every port
     conclusively does not have the project. Raises :class:`IdeBusyError` when no IDE
     matched but at least one stayed inconclusive until the budget ran out: that is not
     evidence that the project is closed, so the caller must not treat it as such.
@@ -258,7 +361,7 @@ async def _discover_ide(project_path: str) -> str | None:
             matched.set()
         return port, url, state
 
-    tasks = [asyncio.ensure_future(probe(p)) for p in _candidate_ports()]
+    tasks = [asyncio.ensure_future(probe(p)) for p in _probe_order(_candidate_ports())]
     states: dict[int, tuple[str, ProbeResult]] = {}
     pending: set[asyncio.Future] = set(tasks)
     try:
@@ -293,7 +396,3 @@ async def _discover_ide(project_path: str) -> str | None:
             "not open; nothing was changed. Retry the call once the IDE responds."
         )
     return None
-
-
-
-
