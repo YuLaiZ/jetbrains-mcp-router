@@ -84,6 +84,7 @@ def make_tool_resp(text="ok", url="http://test"):
 def reset():
     cache._route_cache.clear()
     transport._session_ids.clear()
+    transport._protocol_versions.clear()
     transport._millisecond_timeout_tools.clear()
     transport._ambiguous_timeout_tools.clear()
     transport._req_id = 0
@@ -113,9 +114,23 @@ def assert_read_timeout(timeout, expected):
     actual = timeout.as_dict()["read"]
     assert actual == expected, f"expected read timeout {expected}, got {actual}"
 
+# What an IDE answers to initialize: itself, the tools it offers, and the protocol
+# version it settled on. The router checks for the first two before it settles anything.
+def init_result(protocol_version="2024-11-05"):
+    return {
+        "protocolVersion": protocol_version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "JetBrains IDE", "version": "1.0"},
+    }
+
+
+def make_init_resp(session_id="s1", protocol_version="2024-11-05", url="http://test"):
+    return make_json_resp(init_result(protocol_version), session_id=session_id, url=url)
+
+
 # Init sequence helper: [initialize-resp, notif-resp]
-def init_seq(session_id="s1"):
-    return [make_json_resp({}, session_id=session_id), make_notif_resp()]
+def init_seq(session_id="s1", protocol_version="2024-11-05"):
+    return [make_init_resp(session_id, protocol_version), make_notif_resp()]
 
 
 # ── T1: _extract_sse ─────────────────────────────────────────────────────────
@@ -392,6 +407,8 @@ async def test_t52_lock_makes_another_process_wait():
     transport._session_ids[url] = "s1"
 
     async def match(target_url, **kw):
+        if kw["json"]["method"] == "initialize":
+            return make_init_resp(url=target_url)
         return make_json_resp({"isError": False}, url=target_url)
 
     mock = AsyncMock()
@@ -1152,18 +1169,20 @@ async def test_t7_dead_port():
     print("T7: dead port -> _project_paths_at returns []")
     reset()
     url = "http://127.0.0.1:9991/stream"
-    # _initialize ConnectError -> NOT added to _session_ids; actual call also ConnectError -> ConnectionError
+    # The handshake gets a ConnectError: the port is not added to _session_ids, and
+    # nothing more is sent to it (allows re-init on the next call).
     seq = [
-        httpx.ConnectError("refused", request=req(9991)),   # _initialize fails
-        httpx.ConnectError("refused", request=req(9991)),   # actual call -> ConnectionError
+        httpx.ConnectError("refused", request=req(9991)),   # _initialize fails: the call ends
     ]
-    mock, _ = make_mock(seq)
+    mock, box = make_mock(seq)
     transport._http = mock
 
     paths = await discover._project_paths_at(url)
     assert paths == [], f"expected [], got {paths}"
+    assert box[0] == 1, f"a refused handshake must not be followed by a request, got {box[0]}"
     assert url not in transport._session_ids, "dead port should NOT be in _session_ids (allows re-init later)"
     print(f"  {P} ConnectError -> empty list, no exception raised")
+    print(f"  {P} the handshake alone was sent")
     print(f"  {P} dead port NOT added to _session_ids (re-init allowed on next call)\n")
 
 
@@ -1182,17 +1201,17 @@ async def test_t11_late_start_ide():
         call_count[0] += 1
         n = call_count[0]
         r = httpx.Request("POST", target_url)
-        if n <= 2:
-            # Calls 1-2: both fail (IDE dead at startup)
+        if n == 1:
+            # Call 1: the handshake fails (IDE dead at startup), and nothing else is sent
             raise httpx.ConnectError("not yet", request=r)
+        elif n == 2:
+            # Call 2: _initialize (IDE now alive)
+            return make_init_resp(session_id="late-s", url=target_url)
         elif n == 3:
-            # Call 3: _initialize (IDE now alive)
-            return make_json_resp({}, session_id="late-s", url=target_url)
-        elif n == 4:
-            # Call 4: notifications/initialized
+            # Call 3: notifications/initialized
             return make_notif_resp(url=target_url)
         else:
-            # Call 5: get_repositories
+            # Call 4: get_repositories
             return make_json_resp(ide_result, url=target_url)
 
     mock = AsyncMock()
@@ -1337,7 +1356,7 @@ async def test_t10_cache_stale():
         if port == "9987":
             # _initialize + notif + get_repositories
             if call_counts["9987"] == 1:
-                return make_json_resp({}, session_id="new-s")
+                return make_init_resp(session_id="new-s")
             elif call_counts["9987"] == 2:
                 return make_notif_resp()
             else:
@@ -1444,7 +1463,6 @@ async def test_t25_probe_states():
     print("T25: _project_matches_at returns a three-state result")
     reset()
     url = "http://127.0.0.1:9956/stream"
-    transport._session_ids[url] = "s1"  # no handshake: exactly one request per probe
     norm = cache._norm(_fake_path("project_a"))
     State = probe.ProbeResult
     refused = httpx.ConnectError("refused", request=req(9956))
@@ -1467,7 +1485,7 @@ async def test_t25_probe_states():
             "HTTP 404 after session retry",
             [
                 not_found,
-                make_json_resp({}, session_id="s2", url=url),
+                make_init_resp(session_id="s2", url=url),
                 make_notif_resp(url=url),
                 not_found,
             ],
@@ -1480,6 +1498,7 @@ async def test_t25_probe_states():
         ("HTTP 429", [make_json_resp({}, status=429, url=url)], State.INDETERMINATE),
     ]
     for label, replies, expected in cases:
+        transport._session_ids[url] = "s1"  # a session is held: no handshake, one request per probe
         mock, box = make_mock(replies)
         transport._http = mock
         state = await discover._project_matches_at(url, norm)
@@ -1507,6 +1526,7 @@ async def test_t25_probe_states():
         ),
     ]
     for label, replies, expected in after_a_stall:
+        transport._session_ids[url] = "s1"
         mock, box = make_mock(replies)
         transport._http = mock
         state = await discover._project_matches_at(url, norm, inconclusive_before=True)
@@ -1525,6 +1545,7 @@ async def test_t25_probe_states():
         ("linux", State.INDETERMINATE),
         ("win32", State.NOT_MATCHED),
     ):
+        transport._session_ids[url] = "s1"
         mock, box = make_mock([connect_timeout])
         transport._http = mock
         with patch.object(probe.sys, "platform", platform):
@@ -1532,6 +1553,7 @@ async def test_t25_probe_states():
         assert state is expected, f"connect timeout on {platform}: expected {expected}, got {state}"
         assert box[0] == 1, f"one request expected, got {box[0]}"
         print(f"  {P} connect timeout on a port with a session ({platform}) -> {expected.name}")
+    transport._session_ids[url] = "s1"
     mock, box = make_mock([refused])
     transport._http = mock
     state = await discover._project_matches_at(url, norm)
@@ -1546,13 +1568,15 @@ async def test_t25_probe_states():
     cut = httpx.RemoteProtocolError(
         "Server disconnected without sending a response.", request=req(9956)
     )
+    transport._session_ids[url] = "s1"
     mock, box = make_mock([cut, cut, cut])
     transport._http = mock
     with warnings_logged() as loud:
         state = await discover._project_matches_at(url, norm)
     assert state is State.INDETERMINATE, state
-    # The request, then the handshake and the request of the retry.
-    assert box[0] == 3, f"one cut connection is one request and one retry, got {box[0]}"
+    # The request, then the handshake of the retry, which is cut as well: a handshake
+    # that fails is not followed by the request it was for.
+    assert box[0] == 2, f"one cut connection is one request and one retry, got {box[0]}"
     assert not loud, f"one attempt is no warning of its own: {loud}"
     print(f"  {P} IDE cuts the connection it accepted -> {State.INDETERMINATE.name}, quietly")
     print()
@@ -1564,16 +1588,16 @@ async def test_t26_restricted_endpoint_is_quiet():
     reset()
     url = "http://127.0.0.1:9955/stream"
     norm = cache._norm(_fake_path("project_a"))
-    # No cached session: the handshake and the probe both get a 401.
-    mock, box = make_mock([make_json_resp({}, status=401, url=url) for _ in range(2)])
+    # No cached session: the handshake gets a 401, which ends the attempt.
+    mock, box = make_mock([make_json_resp({}, status=401, url=url)])
     transport._http = mock
 
     with patch.object(discover.log, "warning") as warn:
         state = await discover._project_matches_at(url, norm)
     assert state is probe.ProbeResult.NOT_MATCHED
-    assert box[0] == 2, f"expected handshake + probe, got {box[0]} request(s)"
+    assert box[0] == 1, f"expected the handshake alone, got {box[0]} request(s)"
     assert not warn.called, f"unexpected warnings: {warn.call_args_list}"
-    print(f"  {P} 401 on handshake and on probe produced no WARNING\n")
+    print(f"  {P} 401 on the handshake produced no WARNING, and nothing else was sent\n")
 
 
 # ── T27: cached route survives a short IDE stall (retry within budget) ────────
@@ -1856,7 +1880,7 @@ async def test_t31_probe_uses_probe_timeout():
     norm = cache._norm(_fake_path("project_a"))
     # No cached session: initialize + initialized + get_repositories
     mock, box = make_mock([
-        make_json_resp({}, session_id="s9", url=url),
+        make_init_resp(session_id="s9", url=url),
         make_notif_resp(url=url),
         make_json_resp(MATCH_OK, url=url),
     ])
@@ -2284,7 +2308,11 @@ async def test_t24_sdk_handler_reports_iserror():
             return make_json_resp(
                 {"isError": False, "structuredContent": {"roots": []}}, url=target_url
             )
-        # initialize / notifications/initialized / the forwarded tool call
+        if rpc["method"] == "initialize":
+            return make_init_resp(url=target_url)
+        if rpc["method"] == "notifications/initialized":
+            return make_notif_resp(url=target_url)
+        # the forwarded tool call
         return make_json_resp(ide_result, url=target_url)
 
     mock = AsyncMock()
@@ -2596,8 +2624,8 @@ class StartableIde:
 
     ``start`` is what the router gets in place of _launch_ide(): it notes what it was
     started with and switches the IDE on, after ``on_start`` has run. ``on_probe`` runs
-    once, on the first probe of another port after the start, for an IDE that changes
-    while loading. ``loading`` is what the IDE's first probes after the start come
+    once, on the first request to another port after the start (the handshake of a
+    probe included), for an IDE that changes while loading. ``loading`` is what the IDE's first probes after the start come
     to, "timeout" or "reject". With ``opens`` off it never does open the project,
     and with ``"stall"`` it answers no probe at all, as a busy IDE does. ``reply`` is
     its answer to the tool the router forwards.
@@ -2636,12 +2664,12 @@ class StartableIde:
         rpc = kw["json"]
         self.requests.append((target_url, rpc))
         if not (self.running and target_url == f"http://127.0.0.1:{self.port}/stream"):
-            if self.running and self.on_probe is not None and rpc["method"] == "tools/call":
+            if self.running and self.on_probe is not None:
                 self.on_probe()
                 self.on_probe = None
             raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
         if rpc["method"] == "initialize":
-            return make_json_resp({}, url=target_url)
+            return make_init_resp(url=target_url)
         if rpc["method"] == "notifications/initialized":
             return make_notif_resp(url=target_url)
         if rpc["method"] == "tools/list":
@@ -4061,3 +4089,594 @@ async def test_t76_run_ignores_proxy_environment_variables():
             transport._http = saved_http
         elif hasattr(transport, "_http"):
             del transport._http
+
+
+
+def always(reply):
+    """A post for `_http` that answers every request with ``reply``.
+
+    `reply` is returned as it is, or raised when it is an exception, so that a probe
+    which retries meets the same failure as often as it asks.
+    """
+    async def post(target_url, **kw):
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    return post
+
+
+# ── T77: a tool call is never repeated, whichever way the connection went ─────
+async def test_t77_tool_call_is_not_repeated():
+    print("T77: a tool call that may have been carried out is not repeated")
+    reset()
+    url = "http://127.0.0.1:9947/stream"
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+    cache._route_cache[norm] = url  # the route is checked first, as for any call
+    cut = httpx.RemoteProtocolError(
+        "Server disconnected without sending a response.", request=req(9947)
+    )
+    args = {"projectPath": project, "command": "make"}
+
+    def calls_of(name):
+        """The tools/call requests for `name` the router sent."""
+        return [
+            call.kwargs["json"]
+            for call in transport._http.post.call_args_list
+            if call.kwargs["json"]["method"] == "tools/call"
+            and call.kwargs["json"]["params"]["name"] == name
+        ]
+
+    for label, reply in (("cut connection", cut), ("HTTP 404", make_404(url=url))):
+        transport._session_ids[url] = "s1"
+        transport._protocol_versions[url] = "2025-11-25"
+        mock, box = make_mock([make_json_resp(MATCH_OK, url=url), reply])
+        transport._http = mock
+
+        # Through the SDK's handler, as a client's call arrives: a failure is a result
+        # with isError set, carrying the message.
+        response = await server._on_call_tool(
+            _ctx(), types.CallToolRequestParams(name="execute_tool", arguments=args)
+        )
+        assert response.is_error is True, (label, response)
+        message = response.content[0].text
+        assert "Outcome unknown" in message and "check before retrying" in message, (
+            label, message
+        )
+        sent = calls_of("execute_tool")
+        assert len(sent) == 1, (label, f"the call was sent {len(sent)} times")
+        assert sent[0]["params"]["arguments"] == {**args, "projectPath": norm}, (label, sent)
+        assert box[0] == 2, (label, f"expected the route's check and the one call, got {box[0]}")
+        # What was settled with the IDE is gone, and the router knows it is.
+        assert url not in transport._session_ids, (label, "the stale session was kept")
+        assert url not in transport._protocol_versions, (label, "the stale version was kept")
+        # The route is no evidence that the project was closed: it stays.
+        assert cache._route_cache[norm] == url, (label, "the route was dropped")
+        print(f"  {P} {label}: sent once, isError says the outcome is unknown, session forgotten")
+
+    # With the replay switched off, a plain read is sent once as well.
+    transport._session_ids[url] = "s1"
+    mock, box = make_mock([make_404(url=url)])
+    transport._http = mock
+    try:
+        await transport._post(url, "tools/list", {}, _retry=False)
+        raise AssertionError("should have raised ConnectionError")
+    except ConnectionError as error:
+        message = str(error)
+    assert "Outcome unknown" in message, message
+    assert box[0] == 1, f"expected one request, got {box[0]}"
+    print(f"  {P} with the replay switched off, a plain read is sent once as well\n")
+
+
+# ── T78: a plain read is sent again once, after a fresh handshake ─────────────
+async def test_t78_plain_reads_are_replayed_once():
+    print("T78: tools/list and get_repositories are sent again once after the connection goes")
+    url = "http://127.0.0.1:9946/stream"
+    cut = httpx.RemoteProtocolError(
+        "Server disconnected without sending a response.", request=req(9946)
+    )
+    reads = (  # (label, method, params, what the IDE answers in the end)
+        ("tools/list", "tools/list", {}, {"tools": [{"name": "x"}]}),
+        (
+            "get_repositories",
+            "tools/call",
+            {"name": "get_repositories", "arguments": {"projectPath": _fake_path("project_a")}},
+            MATCH_OK,
+        ),
+    )
+    for label, method, params, answer in reads:
+        for how, first in (("cut connection", cut), ("HTTP 404", make_404(url=url))):
+            reset()
+            transport._session_ids[url] = "s1"  # held from an earlier handshake, ...
+            transport._protocol_versions[url] = "2024-11-05"
+            mock, box = make_mock([
+                first,
+                *init_seq("s2", protocol_version="2025-11-25"),  # ... which the replay renews
+                make_json_resp(answer, url=url),
+            ])
+            transport._http = mock
+
+            result = await transport._post(url, method, params)
+            assert result == answer, (label, how, result)
+            assert box[0] == 4, (label, how, f"expected the request, the handshake and the replay, got {box[0]}")
+            sent = [call.kwargs["json"] for call in mock.post.call_args_list]
+            assert sent[0]["method"] == sent[-1]["method"] == method, (label, how)
+            assert sent[0]["params"] == sent[-1]["params"] == params, (label, how, "the replay asked for something else")
+            assert transport._session_ids[url] == "s2", (label, how)
+            assert transport._protocol_versions[url] == "2025-11-25", (
+                label, how, "the version of the session that is gone was kept"
+            )
+            # And the replay went in with what the new handshake settled.
+            assert mock.post.call_args_list[-1].kwargs["headers"]["MCP-Protocol-Version"] == "2025-11-25"
+            print(f"  {P} {label}, {how}: sent again once, after a fresh handshake")
+    print()
+
+
+# ── T79: a handshake that fails sends no request, and a busy IDE keeps its route ─
+async def test_t79_failed_handshake_is_classified_and_keeps_the_route():
+    print("T79: a handshake that fails sends no request, settles nothing, and is classified like a request")
+    reset()
+    url = "http://127.0.0.1:9945/stream"
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+    State = probe.ProbeResult
+    stalled = httpx.ReadTimeout("stalled", request=req(9945))
+    refused = httpx.ConnectError("refused", request=req(9945))
+
+    # One attempt, no session: the handshake alone fails, each way it can.
+    for label, reply, expected in (
+        ("HTTP 503", make_json_resp({}, status=503, url=url), State.INDETERMINATE),
+        ("HTTP 401", make_json_resp({}, status=401, url=url), State.NOT_MATCHED),
+        ("read timeout", stalled, State.INDETERMINATE),
+        ("connection cut", httpx.RemoteProtocolError("cut", request=req(9945)), State.INDETERMINATE),
+        ("connection refused", refused, State.NOT_MATCHED),
+    ):
+        mock, box = make_mock([reply])
+        transport._http = mock
+        with warnings_logged() as loud:
+            state = await discover._project_matches_at(url, norm)
+        assert state is expected, (label, state)
+        assert box[0] == 1, (label, f"the handshake was followed by a request: {box[0]}")
+        assert url not in transport._session_ids, (label, "a failed handshake settled a session")
+        assert url not in transport._protocol_versions, (label, "a failed handshake settled a version")
+        assert not loud, (label, loud)
+        print(f"  {P} {label} on the handshake alone -> {expected.name}, quietly, one request")
+
+    # The handshake's second half counts as much: an IDE that answers initialize and
+    # then fails the initialized notification has confirmed no session. What was
+    # settled is forgotten, nothing is sent on it, and the probe is classified as
+    # the same failure of the handshake alone would be.
+    for label, reply, expected in (
+        ("HTTP 503 on the notification", make_json_resp({}, status=503, url=url), State.INDETERMINATE),
+        ("connection cut on the notification", httpx.RemoteProtocolError("cut", request=req(9945)), State.INDETERMINATE),
+        ("read timeout on the notification", stalled, State.INDETERMINATE),
+        ("HTTP 401 on the notification", make_json_resp({}, status=401, url=url), State.NOT_MATCHED),
+    ):
+        mock, box = make_mock([make_init_resp(session_id="s1", url=url), reply])
+        transport._http = mock
+        with warnings_logged() as loud:
+            state = await discover._project_matches_at(url, norm)
+        assert state is expected, (label, state)
+        assert box[0] == 2, (label, f"the failed notification was followed by a request: {box[0]}")
+        assert url not in transport._session_ids, (label, "the session of an unconfirmed handshake was kept")
+        assert url not in transport._protocol_versions, (label, "the version of an unconfirmed handshake was kept")
+        assert not loud, (label, loud)
+        print(f"  {P} {label} -> {expected.name}, the session forgotten, no request")
+
+    # A connection the router has not even made in time is a dead port, as ever.
+    mock, box = make_mock([httpx.ConnectTimeout("no answer", request=req(9945))])
+    transport._http = mock
+    with patch.object(probe.sys, "platform", "linux"):
+        state = await discover._project_matches_at(url, norm)
+    assert state is State.NOT_MATCHED and box[0] == 1, state
+    print(f"  {P} connect timeout on a port nothing is known about -> NOT_MATCHED, as before")
+
+    # Once inconclusive, the port stays so: a handshake that stalls, then one that is
+    # refused, is the same overloaded IDE.
+    mock, box = make_mock([stalled, refused])
+    transport._http = mock
+    assert await discover._project_matches_at(url, norm) is State.INDETERMINATE
+    assert await discover._project_matches_at(url, norm, inconclusive_before=True) is State.INDETERMINATE
+    assert box[0] == 2, box[0]
+    print(f"  {P} a stall, then a refused handshake -> INDETERMINATE (inconclusive_before)")
+
+    # Through the routing that keeps or drops a cached route by the probe: the IDE
+    # behind the route keeps failing its handshake, the route is kept, and the caller
+    # is told the IDE is busy, not that the project is closed.
+    for label, reply in (
+        ("HTTP 503", make_json_resp({}, status=503, url=url)),
+        ("read timeout", stalled),
+    ):
+        cache._route_cache[norm] = url
+        mock = AsyncMock()
+        mock.post.side_effect = always(reply)
+        transport._http = mock
+        with probe_timing(budget=0.2, timeout=0.05), warnings_logged() as loud:
+            try:
+                await autoopen._route(project)
+                raise AssertionError(f"{label}: should have raised IdeBusyError")
+            except probe.IdeBusyError as error:
+                message = str(error)
+        assert "cached route was kept" in message.lower(), (label, message)
+        assert cache._route_cache[norm] == url, (label, "the cached route was evicted")
+        assert all(call.args[0] == url for call in mock.post.call_args_list), (label, "probed other ports")
+        assert url not in transport._session_ids, (label, "a failed handshake settled a session")
+        assert len(loud) == 1 and "kept timing out or failing" in loud[0][1], (label, loud)
+        print(f"  {P} {label} through the budget: IdeBusyError, the route kept, one summary warning")
+
+    # Cancelled while the initialized notification is in flight: the session was
+    # settled but never confirmed by the IDE, so it is forgotten all the same.
+    reset()
+    in_flight = asyncio.Event()
+
+    async def cancel_on_notif(target, **kw):
+        if kw["json"]["method"] == "initialize":
+            return make_init_resp(session_id="s1", url=url)
+        in_flight.set()
+        await asyncio.sleep(3600)
+
+    mock = AsyncMock()
+    mock.post.side_effect = cancel_on_notif
+    transport._http = mock
+    task = asyncio.ensure_future(transport._initialize(url))
+    await asyncio.wait_for(in_flight.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert url not in transport._session_ids, "an unconfirmed session was kept after cancellation"
+    assert url not in transport._protocol_versions
+    print(f"  {P} cancelled during notifications/initialized: unconfirmed session and version forgotten")
+    print()
+
+
+# ── T80: an endpoint that answers, but not as an MCP server ───────────────────
+async def test_t80_endpoint_that_is_no_mcp_server():
+    print("T80: an endpoint that is no MCP server is left out; an IDE not itself for a moment keeps the route")
+    reset()
+    url = "http://127.0.0.1:9944/stream"
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+    State = probe.ProbeResult
+    request = req(9944)
+    html = httpx.Response(
+        200, content=b"<html>welcome</html>", headers={"content-type": "text/html"}, request=request
+    )
+    plain = httpx.Response(
+        200, content=b"pong", headers={"content-type": "text/plain"}, request=request
+    )
+    json_list = httpx.Response(
+        200, content=b"[1, 2, 3]", headers={"content-type": "application/json"}, request=request
+    )
+    sse_empty = httpx.Response(
+        200, content=b"event: ping\n\n", headers={"content-type": "text/event-stream"}, request=request
+    )
+    rpc_error = httpx.Response(
+        200,
+        content=json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}}
+        ).encode(),
+        headers={"content-type": "application/json"},
+        request=request,
+    )
+    rpc_error_no_object = httpx.Response(
+        200,
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "error": "forbidden"}).encode(),
+        headers={"content-type": "application/json"},
+        request=request,
+    )
+    well_formed = {"serverInfo": {"name": "IDE", "version": "1"}, "capabilities": {"tools": {}}}
+    for label, reply in (
+        ("an HTML page", html),
+        ("plain text", plain),
+        ("a JSON array of non-objects", json_list),
+        ("an SSE stream with no message", sse_empty),
+        ("a JSON-RPC error", rpc_error),
+        ("a JSON-RPC error that is no object", rpc_error_no_object),
+        ("a result with no serverInfo", make_json_resp({}, url=url)),
+        ("a serverInfo that is not an object", make_json_resp({**well_formed, "serverInfo": "IDE"}, url=url)),
+        ("a server with no name", make_json_resp({**well_formed, "serverInfo": {"version": "1"}}, url=url)),
+        ("a server that offers no tools", make_json_resp({**well_formed, "capabilities": {}}, url=url)),
+        ("tools that are not an object", make_json_resp({**well_formed, "capabilities": {"tools": []}}, url=url)),
+    ):
+        mock, box = make_mock([reply])
+        transport._http = mock
+        with warnings_logged() as loud:
+            state = await discover._project_matches_at(url, norm)
+        assert state is State.NOT_MATCHED, (label, state)
+        assert box[0] == 1, (label, f"the handshake's answer was followed by a request: {box[0]}")
+        sent = mock.post.call_args_list[0].kwargs["json"]
+        assert sent["method"] == "initialize", (label, sent)
+        assert "projectPath" not in json.dumps(sent), (label, "the project's path went to a stranger")
+        assert url not in transport._session_ids, (label, "a handshake settled a session")
+        assert not loud, (label, loud)
+        print(f"  {P} {label}: NOT_MATCHED, the handshake alone, nothing of the project sent")
+
+    # Left out of discovery as any other empty port is: no IDE found, nothing settled.
+    old_start, old_count = settings.port_start, settings.port_count
+    settings.port_start, settings.port_count = 9944, 1
+    try:
+        mock = AsyncMock()
+        mock.post.side_effect = always(html)
+        transport._http = mock
+        try:
+            await autoopen._route(project)
+            raise AssertionError("should have raised RuntimeError")
+        except RuntimeError as error:
+            message = str(error)
+        assert message.startswith("No JetBrains IDE found"), message
+        assert not transport._session_ids and not cache._route_cache
+        print(f"  {P} nothing but such an endpoint: the usual 'No IDE found'")
+
+        # tools/list treats a stranger on an unknown port the same way: quietly skipped,
+        # not warned as an unexpected failure or counted as a silent IDE.
+        old_tools_cache = settings.tools_cache_path
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings.tools_cache_path = Path(tmpdir) / "tools.json"
+            try:
+                with warnings_logged() as loud:
+                    try:
+                        await server.handle_list_tools()
+                        raise AssertionError("should have raised RuntimeError")
+                    except RuntimeError as error:
+                        list_msg = str(error)
+                assert list_msg.startswith("No JetBrains IDE found"), list_msg
+                assert not loud, loud
+                print(f"  {P} tools/list skips such an endpoint quietly")
+            finally:
+                settings.tools_cache_path = old_tools_cache
+    finally:
+        settings.port_start, settings.port_count = old_start, old_count
+        reset()
+
+    # The same answer from a port the router holds a session with: that is the IDE's
+    # MCP server not being itself for a moment (starting, shutting down), which is no
+    # evidence that the project is closed.
+    cache._route_cache[norm] = url
+    transport._session_ids[url] = "s1"
+    mock, box = make_mock([html])
+    transport._http = mock
+    with warnings_logged() as loud:
+        state = await discover._project_matches_at(url, norm)
+    assert state is State.INDETERMINATE, state
+    assert box[0] == 1, f"the request itself: the session is still there, got {box[0]} requests"
+    assert not loud, loud
+    print(f"  {P} the same from a port with a session -> INDETERMINATE, quietly")
+
+    # Also once the session turned out to be gone: a 404, then a handshake that gets
+    # that answer. The IDE is known to be there all the same.
+    transport._session_ids[url] = "s1"
+    mock, box = make_mock([make_404(url=url), html])
+    transport._http = mock
+    state = await discover._project_matches_at(url, norm)
+    assert state is State.INDETERMINATE, state
+    assert box[0] == 2 and url not in transport._session_ids, (box[0], transport._session_ids)
+    print(f"  {P} a 404, then such a handshake, from a port with a session -> INDETERMINATE")
+
+    # Even across repeated retries after the 404 cleared the session, the route stays
+    # cached and the probe reports IdeBusyError instead of dropping it on round two.
+    cache._route_cache[norm] = url
+    transport._session_ids[url] = "s1"
+    calls = 0
+
+    async def forty_four_then_html(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return make_404(url=url) if calls == 1 else html
+
+    mock = AsyncMock()
+    mock.post.side_effect = forty_four_then_html
+    transport._http = mock
+    with probe_timing(budget=0.2, timeout=0.05), warnings_logged() as loud:
+        try:
+            await autoopen._route(project)
+            raise AssertionError("should have raised IdeBusyError")
+        except probe.IdeBusyError as error:
+            message = str(error)
+    assert "cached route was kept" in message.lower(), message
+    assert cache._route_cache[norm] == url, "the cached route was evicted"
+    assert calls >= 3, f"expected 404 plus at least two HTML handshakes, got {calls}"
+    assert len(loud) == 1, loud
+    print(f"  {P} a 404 followed by repeated non-MCP handshakes -> IdeBusyError, route kept ({calls} calls)")
+
+    # So the cached route survives it, through the probe budget.
+    transport._session_ids[url] = "s1"
+    mock = AsyncMock()
+    mock.post.side_effect = always(html)
+    transport._http = mock
+    with probe_timing(budget=0.2, timeout=0.05), warnings_logged() as loud:
+        try:
+            await autoopen._route(project)
+            raise AssertionError("should have raised IdeBusyError")
+        except probe.IdeBusyError as error:
+            message = str(error)
+    assert "cached route was kept" in message.lower(), message
+    assert cache._route_cache[norm] == url, "the cached route was evicted"
+    assert len(loud) == 1, loud
+    print(f"  {P} through the budget: IdeBusyError, the route kept\n")
+
+
+# ── T81: the protocol version is settled with each IDE, and anew with each session ─
+async def test_t81_protocol_version_is_settled_per_ide_and_session():
+    print("T81: the protocol version is settled with each IDE, and anew with each session")
+    reset()
+    old_url = "http://127.0.0.1:9943/stream"  # an IDE on the version the router asks for
+    new_url = "http://127.0.0.1:9942/stream"  # one on a later version
+    listed = make_json_resp({"tools": []})
+
+    def sent_to(mock):
+        """The headers of each request the router sent, in order."""
+        return [call.kwargs["headers"] for call in mock.post.call_args_list]
+
+    # The router asks for a version of its own choosing, and an IDE that settles on
+    # it is not sent a header it does not know.
+    mock, box = make_mock([*init_seq("s1", protocol_version="2024-11-05"), listed])
+    transport._http = mock
+    await transport._post(old_url, "tools/list", {})
+    asked = mock.post.call_args_list[0].kwargs["json"]["params"]["protocolVersion"]
+    assert asked == "2024-11-05", asked
+    assert transport._protocol_versions == {old_url: "2024-11-05"}
+    assert all("MCP-Protocol-Version" not in headers for headers in sent_to(mock))
+    print(f"  {P} the router asks for {asked}; an IDE that settles on it gets no version header")
+
+    # An IDE on a later version gets it back from the handshake's notification on,
+    # next to the session; the handshake itself names the version in its body only.
+    mock, box = make_mock([*init_seq("s2", protocol_version="2025-11-25"), listed])
+    transport._http = mock
+    await transport._post(new_url, "tools/list", {})
+    assert transport._protocol_versions == {old_url: "2024-11-05", new_url: "2025-11-25"}, (
+        "one IDE's version leaked into the other's"
+    )
+    init_headers, notif_headers, list_headers = sent_to(mock)
+    assert "MCP-Protocol-Version" not in init_headers, init_headers
+    assert notif_headers["MCP-Protocol-Version"] == "2025-11-25"
+    assert list_headers["MCP-Protocol-Version"] == "2025-11-25"
+    assert list_headers["Mcp-Session-Id"] == "s2"
+    assert "MCP-Protocol-Version" not in transport._build_headers(old_url), "the first IDE's headers changed"
+    print(f"  {P} an IDE on 2025-11-25 gets MCP-Protocol-Version from the handshake's notification on")
+    print(f"  {P} the two IDEs' versions do not mix")
+
+    # Where the header starts; and what is no version to go by.
+    for version, header in (("2025-06-18", True), ("2025-06-17", False), ("2026-07-28", True)):
+        transport._protocol_versions[old_url] = version
+        assert ("MCP-Protocol-Version" in transport._build_headers(old_url)) is header, version
+    print(f"  {P} the header goes in from 2025-06-18 on, and not before")
+    transport._clear_session(old_url)
+    for version in (None, "", 7, "bogus"):
+        result = init_result()
+        if version is None:
+            del result["protocolVersion"]
+        else:
+            result["protocolVersion"] = version
+        mock, box = make_mock([
+            make_json_resp(result, url=old_url), make_notif_resp(url=old_url), listed
+        ])
+        transport._http = mock
+        assert await transport._post(old_url, "tools/list", {}) == {"tools": []}
+        assert old_url not in transport._protocol_versions, (version, "recorded as a version")
+        assert "MCP-Protocol-Version" not in transport._build_headers(old_url), version
+        transport._clear_session(old_url)
+    print(f"  {P} an IDE that names no version (none, empty, not a string, or not a date) settles none: no header")
+
+    # The clearing itself: both at once, and nothing left to clear is no complaint.
+    transport._session_ids[old_url], transport._protocol_versions[old_url] = "s", "2025-11-25"
+    transport._clear_session(old_url)
+    assert old_url not in transport._session_ids and old_url not in transport._protocol_versions
+    transport._clear_session(old_url)
+    print(f"  {P} _clear_session() forgets the session and the version together")
+
+    # A session that is gone takes its version with it, and the next handshake settles
+    # anew: whichever way round the IDE moved.
+    transport._session_ids[new_url], transport._protocol_versions[new_url] = "s2", "2025-11-25"
+    mock, box = make_mock([
+        httpx.RemoteProtocolError("cut", request=req(9942)),
+        *init_seq("s3", protocol_version="2024-11-05"),
+        listed,
+    ])
+    transport._http = mock
+    await transport._post(new_url, "tools/list", {})
+    assert transport._session_ids[new_url] == "s3"
+    assert transport._protocol_versions[new_url] == "2024-11-05", "the version of the session that is gone was kept"
+    assert "MCP-Protocol-Version" not in transport._build_headers(new_url)
+    transport._session_ids[new_url], transport._protocol_versions[new_url] = "s3", "2024-11-05"
+    mock, box = make_mock([make_404(url=new_url), *init_seq("s4", protocol_version="2025-11-25"), listed])
+    transport._http = mock
+    await transport._post(new_url, "tools/list", {})
+    assert transport._session_ids[new_url] == "s4"
+    assert transport._build_headers(new_url)["MCP-Protocol-Version"] == "2025-11-25"
+    print(f"  {P} a cut connection and a 404 each take the version with them; the next handshake settles anew")
+
+    # So does a route that no longer holds. The IDE moved from one port to another:
+    # the old port's session and version are forgotten with the route, and the new
+    # port is asked afresh, handshake and all.
+    moved_url = "http://127.0.0.1:9941/stream"
+    project = _fake_path("project_a")
+    norm = cache._norm(project)
+
+    async def moved(target_url, **kw):
+        rpc = kw["json"]
+        if target_url == new_url:
+            if rpc["method"] == "initialize":
+                raise httpx.ConnectError("gone", request=httpx.Request("POST", target_url))
+            return make_json_resp(REJECT_PROJECT, url=target_url)
+        if rpc["method"] == "initialize":
+            return make_init_resp(session_id="s5", url=target_url)
+        if rpc["method"] == "notifications/initialized":
+            return make_notif_resp(url=target_url)
+        return make_json_resp(MATCH_OK, url=target_url)
+
+    old_start, old_count = settings.port_start, settings.port_count
+    settings.port_start, settings.port_count = 9941, 2
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            with cache_file_at(Path(tmp) / "cache.json"):
+                cache._route_cache[norm] = new_url
+                transport._session_ids[new_url] = "s4"
+                transport._protocol_versions[new_url] = "2025-11-25"
+                mock = AsyncMock()
+                mock.post.side_effect = moved
+                transport._http = mock
+
+                assert await autoopen._route(project) == moved_url
+                assert new_url not in transport._session_ids, "the stale route's session was kept"
+                assert new_url not in transport._protocol_versions, "the stale route's version was kept"
+                assert transport._session_ids[moved_url] == "s5"
+                assert transport._protocol_versions[moved_url] == "2024-11-05"
+                assert cache._route_cache[norm] == moved_url
+                asked = [
+                    (call.args[0], call.kwargs["json"]["method"])
+                    for call in mock.post.call_args_list
+                ]
+                assert asked[0] == (new_url, "tools/call"), asked  # the cached route's check
+                assert (moved_url, "initialize") in asked, asked  # then the IDE that has it, afresh
+    finally:
+        settings.port_start, settings.port_count = old_start, old_count
+        reset()
+    print(f"  {P} a route found stale: its session and version forgotten, the new IDE asked afresh")
+
+    # A concurrent request arriving while notifications/initialized is still in flight
+    # must not see the unconfirmed session ID or jump straight to tools/call.
+    reset()
+    notif_started = asyncio.Event()
+    release_notif = asyncio.Event()
+    events: list[tuple[str, str]] = []  # (method, Mcp-Session-Id header)
+    init_count = 0
+
+    async def concurrent_handshake(target_url, **kw):
+        nonlocal init_count
+        rpc = kw["json"]
+        method = rpc["method"]
+        sid_header = (kw.get("headers") or {}).get("Mcp-Session-Id", "")
+        events.append((method, sid_header))
+        if method == "initialize":
+            init_count += 1
+            return make_init_resp(session_id=f"c{init_count}", url=target_url)
+        if method == "notifications/initialized":
+            if sid_header == "c1":
+                notif_started.set()
+                await release_notif.wait()
+                return httpx.Response(500, request=httpx.Request("POST", target_url))
+            return make_notif_resp(url=target_url)
+        return make_json_resp(MATCH_OK, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = concurrent_handshake
+    transport._http = mock
+
+    first = asyncio.ensure_future(transport._post(new_url, "tools/call", {"name": "get_repositories", "arguments": {"projectPath": project}}))
+    await notif_started.wait()
+    assert new_url not in transport._session_ids, "session published before initialized notification succeeded"
+    second = asyncio.ensure_future(transport._post(new_url, "tools/call", {"name": "get_repositories", "arguments": {"projectPath": project}}))
+    await second
+    assert transport._session_ids[new_url] == "c2"
+    release_notif.set()
+    try:
+        await first
+        raise AssertionError("expected IdeHTTPError for failed initialized notification")
+    except probe.IdeHTTPError as exc:
+        assert exc.status_code == 500, exc
+    assert transport._session_ids[new_url] == "c2", "failed handshake cleared a confirmed session"
+    assert ("tools/call", "c1") not in events, f"unconfirmed session used: {events}"
+    assert ("tools/call", "c2") in events, events
+    print(f"  {P} concurrent handshake: unconfirmed session is not exposed or able to clear a confirmed one\n")
+

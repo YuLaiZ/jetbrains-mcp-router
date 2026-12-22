@@ -34,6 +34,21 @@ class IdeHTTPError(Exception):
         self.status_code = status_code
 
 
+class NotAnMcpServerError(Exception):
+    """An endpoint answered, but not as an MCP server the router can use.
+
+    Either its body was no JSON-RPC response at all, or its answer to ``initialize``
+    named no server or offered no tools. Something else is listening on that port, or
+    an IDE answered before (or after) its MCP server could; see
+    :func:`_classify_probe_failure` for what a probe makes of the difference.
+    """
+
+    def __init__(self, url: str, detail: str) -> None:
+        super().__init__(f"The endpoint at {url} did not answer as an MCP server: {detail}")
+        self.url = url
+        self.detail = detail
+
+
 class IdeBusyError(RuntimeError):
     """No IDE would confirm or deny a project before the probe budget ran out."""
 
@@ -72,8 +87,20 @@ def _classify_probe_failure(
     inconclusive (``inconclusive_before``), and when the connection timed out instead
     of being refused on a port this router holds a session with (``ide_known_there``).
     The latter only holds where a port with nothing on it refuses the connection at
-    once; on Windows such a port times out, so there a timeout says nothing.
+    once; on Windows such a port times out, so there a timeout says nothing. A port
+    known to have an IDE behind it is also the one where an answer that is no MCP
+    server's (:class:`NotAnMcpServerError`) leaves the question open: the IDE's MCP
+    server may merely be starting or shutting down. The same holds after an earlier
+    inconclusive attempt of the same probe (``inconclusive_before``), even if a 404
+    cleared the session in between. From a port nothing is known about, that answer
+    is some other service's, and the port does not route the project.
     """
+    if isinstance(exc, NotAnMcpServerError):
+        return (
+            ProbeResult.INDETERMINATE
+            if ide_known_there or inconclusive_before
+            else ProbeResult.NOT_MATCHED
+        )
     if isinstance(exc, IdeHTTPError):
         transient = exc.status_code >= 500 or exc.status_code in _TRANSIENT_HTTP_STATUSES
         return ProbeResult.INDETERMINATE if transient else ProbeResult.NOT_MATCHED

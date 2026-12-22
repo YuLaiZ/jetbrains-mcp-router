@@ -14,6 +14,7 @@ from .ports import _candidate_ports
 from .probe import (
     IdeBusyError,
     IdeHTTPError,
+    NotAnMcpServerError,
     ProbeResult,
     _classify_probe_failure,
     _log_http_failure,
@@ -115,8 +116,15 @@ async def _project_matches_at(
     that, and only repeated attempts can tell. :func:`_probe_project` does the retrying,
     and passes ``inconclusive_before`` once an attempt came out that way, so that a
     connection which then fails is not taken for an empty port; see
-    :func:`_classify_probe_failure`.
+    :func:`_classify_probe_failure`. The handshake before the request is held to the
+    same rules: a port that cannot be connected to, or that is not an MCP server's,
+    does not route the project, and an IDE that is known to be there and does not
+    answer as itself for the moment may still have it open.
     """
+    # Whether the router holds a session with the port is read before the request: a
+    # request that finds the session gone forgets it (see transport._clear_session),
+    # and the IDE behind it is known all the same.
+    ide_known_there = url in transport._session_ids
     # Inconclusive failures are retried by _probe_project, which warns once if its
     # budget runs out, so the individual attempts stay at DEBUG.
     try:
@@ -127,10 +135,10 @@ async def _project_matches_at(
             read_timeout=read_timeout,
             timeout_log_level=logging.DEBUG,
         )
-    except (ConnectionError, TimeoutError) as exc:
+    except (ConnectionError, TimeoutError, NotAnMcpServerError) as exc:
         log.debug("get_repositories at %s failed: %s", url, exc)
         return _classify_probe_failure(
-            exc, inconclusive_before=inconclusive_before, ide_known_there=url in transport._session_ids
+            exc, inconclusive_before=inconclusive_before, ide_known_there=ide_known_there
         )
     except IdeHTTPError as exc:
         state = _classify_probe_failure(exc)

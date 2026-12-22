@@ -17,7 +17,13 @@ from mcp.server.session import ServerSession
 from . import __version__, autoopen, transport
 from .cache import _load_tools_cache, _store_tools_cache
 from .ports import _candidate_ports, _scanned_ports_description
-from .probe import IdeHTTPError, ProbeResult, _classify_probe_failure, _log_http_failure
+from .probe import (
+    IdeHTTPError,
+    NotAnMcpServerError,
+    ProbeResult,
+    _classify_probe_failure,
+    _log_http_failure,
+)
 from .recent_projects import _recent_projects_for, _stream_url
 from .settings import _TIMEOUT_UNSET, settings
 from .transport import (
@@ -101,14 +107,15 @@ async def handle_list_tools() -> list[types.Tool]:
         :func:`_classify_probe_failure`.
         """
         url = _stream_url(port)
+        ide_known_there = url in transport._session_ids
         try:
             result = await _post(url, "tools/list", {}, read_timeout=list_read_timeout)
             tools = result.get("tools", [])
             log.info("Collected %d tools from port %d", len(tools), port)
             return tools, False
-        except (ConnectionError, TimeoutError) as exc:
+        except (ConnectionError, TimeoutError, NotAnMcpServerError) as exc:
             log.debug("tools/list at port %d unreachable: %s", port, exc)
-            short = _classify_probe_failure(exc, ide_known_there=url in transport._session_ids)
+            short = _classify_probe_failure(exc, ide_known_there=ide_known_there)
             return [], short is ProbeResult.INDETERMINATE
         except IdeHTTPError as exc:
             _log_http_failure(f"tools/list at port {port}", exc.status_code)

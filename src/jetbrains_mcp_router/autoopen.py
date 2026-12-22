@@ -309,7 +309,7 @@ async def _resolve_route(project_path: str) -> tuple[str, str | None]:
             "IDE at %s no longer has project %s (port reassigned?); re-discovering",
             url, normalized,
         )
-        transport._session_ids.pop(url, None)
+        transport._clear_session(url)
         await asyncio.to_thread(_store_route, normalized, None)
 
     url = await _discover_ide(normalized)
