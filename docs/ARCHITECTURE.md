@@ -135,6 +135,7 @@ uvx --offline jetbrains-mcp-router           # 依赖和 wheel 缓存好后可�
 pyproject.toml             # 包元数据、依赖、入口脚本、ruff 与 pytest 配置
 src/jetbrains_mcp_router/  # 上表十个模块
 tests/                     # pytest 套件
+scripts/                   # 打包产物的 stdio 冒烟脚本，CI 与发包后运行
 docs/                      # 配置参考与本文
 ```
 

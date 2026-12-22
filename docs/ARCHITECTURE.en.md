@@ -135,6 +135,7 @@ Repository layout:
 pyproject.toml             # package metadata, dependencies, entry point, ruff and pytest config
 src/jetbrains_mcp_router/  # the ten modules above
 tests/                     # pytest suite
+scripts/                   # the stdio smoke test of the built wheel, run in CI and after a release
 docs/                      # configuration reference and this page
 ```
 

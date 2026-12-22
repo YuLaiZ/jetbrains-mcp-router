@@ -23,6 +23,7 @@
 - **可观测性**：路由与工具调用记录 `elapsed_ms` DEBUG 耗时日志；清理无引用的死代码。
 - **文档重构**：`README.md` 改为默认简体中文，新增 `README.en.md`，移除 `README_zh.md`；配置参考与工作原理拆入 `docs/CONFIGURATION.md` 与 `docs/ARCHITECTURE.md`（各配英文版）；新增本变更记录。
 - **许可证**：新增 Apache-2.0 `NOTICE` 文件并随 wheel 与 sdist 分发。
+- **跨平台 CI 与打包冒烟**：CI 矩阵新增 macOS 与 Windows，并新增 `scripts/smoke_test.py` 在构建后及 PyPI 发布后实测 `uvx` stdio 握手。
 
 ### English
 
@@ -41,6 +42,7 @@
 - **Observability**: routing and tool calls log `elapsed_ms` at DEBUG; unreferenced dead code removed.
 - **Documentation restructuring**: `README.md` is now the default Simplified Chinese document, `README.en.md` is the English version and `README_zh.md` is gone; the configuration reference and design notes moved to `docs/CONFIGURATION.md` and `docs/ARCHITECTURE.md` (each with an English version); this changelog added.
 - **License**: added an Apache-2.0 `NOTICE` file and included it in wheel and sdist distributions.
+- **Cross-platform CI and package smoke test**: added macOS and Windows to the CI matrix and added `scripts/smoke_test.py` to verify `uvx` stdio handshakes after wheel builds and PyPI releases.
 
 ## [0.5.1] - 2026-12-11
 
