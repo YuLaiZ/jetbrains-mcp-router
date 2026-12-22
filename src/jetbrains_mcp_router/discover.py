@@ -118,25 +118,6 @@ def _names_project(open_projects: list[str], project_path: str) -> bool:
     return False
 
 
-async def _project_paths_at(url: str) -> list[str]:
-    """Return normalised project paths open in the IDE at ``url``, or [] on failure.
-
-    When ``get_repositories`` is called without ``projectPath`` the IDE returns
-    ``isError: true`` but still reports the open-project list. Newer IDE builds may
-    use ``structuredContent.projects``; some builds embed the same JSON after the
-    ``Currently open projects:`` marker in ``content[0].text``.
-    """
-    try:
-        result = await _post(url, "tools/call", {"name": "get_repositories", "arguments": {}})
-        return _project_paths_from_result(result) or []
-    except (ConnectionError, TimeoutError) as exc:
-        log.debug("get_repositories at %s unreachable: %s", url, exc)
-        return []
-    except Exception as exc:
-        log.warning("get_repositories at %s failed unexpectedly: %s", url, exc)
-        return []
-
-
 def _text_of(result: dict[str, Any]) -> str:
     """The text blocks of an answer, joined; an error text is read from here."""
     content = result.get("content")

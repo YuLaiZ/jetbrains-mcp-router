@@ -17,7 +17,6 @@ from typing import Any
 from mcp import types
 
 from .settings import settings
-from .transport import _remember_tool_timeout_semantics
 
 log = logging.getLogger("jetbrains-mcp-router")
 
@@ -250,15 +249,16 @@ def _read_tools_cache() -> dict[str, types.Tool]:
 
 
 def _load_tools_cache() -> dict[str, types.Tool]:
-    """The tool list :func:`_store_tools_cache` kept, or ``{}`` when there is none to use."""
+    """The tool list :func:`_store_tools_cache` kept, or ``{}`` when there is none to use.
+
+    Only the list is given back. What it says of each tool's timeout argument is for
+    the caller to read into its record (see server.handle_list_tools), as it does for a
+    list an IDE gives: the file is one more source of definitions, not a record of its
+    own.
+    """
     tools = _read_tools_cache()
-    for name, tool in tools.items():
-        # Same as for a list an IDE gives: a tool's timeout argument only counts for
-        # the router's read timeout once its schema has been classified.
-        _remember_tool_timeout_semantics(name, tool.input_schema)
     if tools:
         log.info("No IDE answered; using %d tool(s) kept in %s", len(tools), settings.tools_cache_path)
     return tools
-
 
 

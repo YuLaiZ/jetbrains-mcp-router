@@ -367,40 +367,47 @@ async def _resolve_route_alone(project_path: str) -> tuple[str, str | None]:
     The second value is set only when no IDE had the project open and this call had it
     opened by starting an IDE that opened it before (see :func:`_open_if_possible`).
     That IDE may still be loading the project, which the caller may want to pass on.
+    How long the routing took, an IDE started for it included, is logged at DEBUG.
     """
-    normalized = _norm(project_path)
+    started = time.perf_counter()
+    try:
+        normalized = _norm(project_path)
 
-    if normalized in cache._route_cache:
-        url = cache._route_cache[normalized]
-        state = await _probe_project(url, normalized)
-        if state is ProbeResult.MATCHED:
-            return url, None
-        if state is ProbeResult.INDETERMINATE:
-            # A busy IDE is not proof that the project was closed: keep the cached
-            # route and fail the call instead of re-probing every port.
-            raise IdeBusyError(
-                f"IDE at {url} did not answer for project {normalized} within "
-                f"{_probe_budget_label()} (it may be busy or unresponsive). "
-                "The cached route was kept; retry the call once the IDE responds."
+        if normalized in cache._route_cache:
+            url = cache._route_cache[normalized]
+            state = await _probe_project(url, normalized)
+            if state is ProbeResult.MATCHED:
+                return url, None
+            if state is ProbeResult.INDETERMINATE:
+                # A busy IDE is not proof that the project was closed: keep the cached
+                # route and fail the call instead of re-probing every port.
+                raise IdeBusyError(
+                    f"IDE at {url} did not answer for project {normalized} within "
+                    f"{_probe_budget_label()} (it may be busy or unresponsive). "
+                    "The cached route was kept; retry the call once the IDE responds."
+                )
+            log.warning(
+                "IDE at %s no longer has project %s (port reassigned?); re-discovering",
+                url, normalized,
             )
-        log.warning(
-            "IDE at %s no longer has project %s (port reassigned?); re-discovering",
-            url, normalized,
-        )
-        transport._clear_session(url)
-        await asyncio.to_thread(_store_route, normalized, None)
+            transport._clear_session(url)
+            await asyncio.to_thread(_store_route, normalized, None)
 
-    url = await _discover_ide(normalized)
-    opened_in = None
-    if url is None:
-        # No IDE has the project open, and none was inconclusive, or _discover_ide
-        # would have raised: only now is starting an IDE worth considering.
-        recent = _recent_projects_for(Path(normalized))
-        url, opened_in = await _open_if_possible(recent)
+        url = await _discover_ide(normalized)
+        opened_in = None
         if url is None:
-            raise _no_ide_error(normalized, recent)
-    await asyncio.to_thread(_store_route, normalized, url)
-    return url, opened_in
+            # No IDE has the project open, and none was inconclusive, or _discover_ide
+            # would have raised: only now is starting an IDE worth considering.
+            recent = _recent_projects_for(Path(normalized))
+            url, opened_in = await _open_if_possible(recent)
+            if url is None:
+                raise _no_ide_error(normalized, recent)
+        await asyncio.to_thread(_store_route, normalized, url)
+        return url, opened_in
+    finally:
+        log.debug(
+            "Routing %s: elapsed_ms=%.2f", project_path, (time.perf_counter() - started) * 1000
+        )
 
 
 async def _route(project_path: str) -> str:

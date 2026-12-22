@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,6 @@ from .recent_projects import _recent_projects_for
 from .settings import _TIMEOUT_UNSET, settings
 from .transport import (
     _post,
-    _remember_tool_timeout_semantics,
     _resolve_tool_read_timeout,
     _tool_from_ide,
 )
@@ -36,7 +36,23 @@ from .transport import (
 log = logging.getLogger("jetbrains-mcp-router")
 
 _listed_tools: frozenset[str] = frozenset()  # the tool names returned to the client last time
+_listed_output_schemas: dict[str, str | None] = {}  # name → the outputSchema returned last time, as _output_schema_key() gives it
 _stand_in_listed = False  # the list given out last time was the router's own open_project
+# Tools whose outputSchema the IDEs disagreed on in a round that heard from every one of
+# them, or confirmed before one fell silent. Kept in memory only: an IDE that stays silent
+# may be the one whose definition conflicted, so its verdict stands until a complete round
+# finds the IDEs agreed again (see handle_list_tools). Empty as a router that just started.
+_output_schema_conflicts: set[str] = set()
+
+
+def _output_schema_key(schema: dict[str, Any] | None) -> str | None:
+    """``schema`` as canonical JSON, ``None`` when there is none: what two are compared by.
+
+    Python's ``==`` on dicts takes ``True`` for ``1`` and ``False`` for ``0``, which
+    JSON Schema does not: ``const: true`` is not ``const: 1``. Serialised with its keys
+    sorted, two schemas are equal exactly as JSON sees them.
+    """
+    return None if schema is None else json.dumps(schema, sort_keys=True)
 
 
 # The one tool the router has of its own. It stands in for the IDEs' tools when there
@@ -58,7 +74,7 @@ _OPEN_PROJECT_TOOL = types.Tool(
                 "type": "string",
                 "description": (
                     "Absolute path of the project, or of a folder inside it. "
-                    "Defaults to the router's working directory."
+                    "Defaults to defaultProject, or the router's working directory if unset."
                 ),
             }
         },
@@ -88,19 +104,43 @@ async def handle_list_tools() -> list[types.Tool]:
     its place, so that the client has a tool list before the first IDE is started.
     Should there be no such union either, the router's own ``open_project`` stands in
     when Auto-Open is on, and only then: it is the one call that can start an IDE.
+
+    What the definitions say of each tool's timeout argument is recorded alongside, as
+    one snapshot that replaces the record as a whole (see
+    transport._adopt_timeout_snapshot). A list every IDE answered in settles it for
+    good; one taken without an IDE, or from the file alone, keeps what was recorded
+    as unclear; the stand-in alone is no tool list and leaves the record as it is.
+
+    A tool that several IDEs offer keeps its first definition, with one exception:
+    its ``outputSchema`` stays only where every IDE offering the tool gives the very
+    same one. A client's SDK validates a result's ``structuredContent`` against the
+    ``outputSchema`` it was given, while the call goes to whichever IDE has the
+    project open, so one IDE's schema would be held to another IDE's answer. Where an
+    IDE gives none, or a different one, the schema is left out for the rest of the
+    round, whatever a later IDE gives; it is left out before the list is kept in the
+    file, so that the file says what the client was told. Each round decides afresh,
+    unless an IDE stayed silent: one that gave the other schema may merely be busy, so
+    a conflict confirmed in a round that heard it stands until a round hears from
+    every IDE again and finds them agreed (see ``_output_schema_conflicts``). With no
+    IDE answering, the stand-in alone, or a failed listing, that record is left as it is.
     """
-    global _listed_tools, _stand_in_listed
+    global _listed_tools, _listed_output_schemas, _output_schema_conflicts, _stand_in_listed
     seen: dict[str, types.Tool] = {}  # name → Tool (first schema wins for duplicates)
+    kept_from: dict[str, str] = {}  # name → the endpoint whose definition of it is kept
+    # Names whose outputSchema is left out of the list: an IDE offering the tool gave
+    # none, or one other than the first definition's. Once in, a later definition that
+    # agrees with the first again does not take it out (X → Y → X stays out).
+    output_schema_dropped: set[str] = set()
     offering_stand_in = False  # the router's own open_project is what is offered
     # Sent to every candidate port, dead or alive, so it waits no longer than a probe.
     list_read_timeout: float | None | object = (
         _TIMEOUT_UNSET if settings.probe_timeout_seconds is None else settings.probe_timeout_seconds
     )
 
-    async def _fetch_from(url: str) -> tuple[list[dict], bool]:
+    async def _fetch_from(url: str) -> tuple[str, list[dict], bool]:
         """The tools of the IDE at ``url``, and whether it may have more than it gave.
 
-        Most endpoints have nothing to ask, which leaves the second value false. An IDE
+        Most endpoints have nothing to ask, which leaves the last value false. An IDE
         that is there but did not answer in time, or failed, may hold tools of its own
         that are missing from what the other IDEs gave, which leaves it true. An
         endpoint that cannot even be connected to is judged as a routing probe judges
@@ -109,40 +149,92 @@ async def handle_list_tools() -> list[types.Tool]:
         ide_known_there = url in transport._session_ids
         try:
             result = await _post(url, "tools/list", {}, read_timeout=list_read_timeout)
-            tools = result.get("tools", [])
+            tools = result.get("tools")
+            if not isinstance(tools, list):
+                log.warning("tools/list at %s returned no tools list", url)
+                return url, [], True
             log.info("Collected %d tools from %s", len(tools), url)
-            return tools, False
+            return url, tools, False
         except (ConnectionError, TimeoutError, NotAnMcpServerError) as exc:
             log.debug("tools/list at %s unreachable: %s", url, exc)
             short = _classify_probe_failure(exc, ide_known_there=ide_known_there)
-            return [], short is ProbeResult.INDETERMINATE
+            return url, [], short is ProbeResult.INDETERMINATE
         except IdeHTTPError as exc:
             _log_http_failure(f"tools/list at {url}", exc.status_code)
-            return [], _classify_probe_failure(exc) is ProbeResult.INDETERMINATE
+            return url, [], _classify_probe_failure(exc) is ProbeResult.INDETERMINATE
         except Exception as exc:
             log.warning("tools/list at %s failed unexpectedly: %s", url, exc)
-            return [], True
+            return url, [], True
 
     urls = ports._candidate_urls()
     fetched = await asyncio.gather(
         *(_fetch_from(url) for url in urls),
         return_exceptions=False,
     )
-    for tools, _ in fetched:
+    # What every definition given this round says of its tool's timeout argument, folded
+    # into one record for the list. It is adopted as a whole once the list is settled,
+    # so that a failure before then leaves the record as it was. ``unclear`` keeps the
+    # argument's schema of each tool found unclear, for the warning.
+    classified: dict[str, bool] = {}
+    unclear: dict[str, Any] = {}
+
+    def _fold(name: str, schema: dict[str, Any]) -> None:
+        if transport._fold_tool_timeout(classified, name, schema):
+            unclear[name] = schema.get("properties", {}).get("timeout")
+
+    for url, tools, _ in fetched:
         for t in tools:
             tool = _tool_from_ide(t)
-            _remember_tool_timeout_semantics(tool.name, tool.input_schema)
             if tool.name not in seen:
                 seen[tool.name] = tool
-    silent = sum(1 for _, short in fetched if short)  # ports with an IDE that gave nothing
+                kept_from[tool.name] = url
+            else:
+                if tool.input_schema != seen[tool.name].input_schema:
+                    # The first definition is the one offered; the others are read for
+                    # the timeout argument all the same, see _fold().
+                    log.debug(
+                        "Tool %s: inputSchema differs between %s (kept) and %s (ignored)",
+                        tool.name,
+                        kept_from[tool.name],
+                        url,
+                    )
+                if (
+                    tool.name not in output_schema_dropped
+                    and _output_schema_key(tool.output_schema)
+                    != _output_schema_key(seen[tool.name].output_schema)
+                ):
+                    output_schema_dropped.add(tool.name)
+                    log.debug(
+                        "Tool %s: outputSchema is not the same from %s (kept) and %s; "
+                        "left out of the list",
+                        tool.name,
+                        kept_from[tool.name],
+                        url,
+                    )
+            _fold(tool.name, tool.input_schema)
+    silent = sum(1 for _, _, short in fetched if short)  # ports with an IDE that gave nothing
 
     if seen:
+        if silent:
+            # An IDE that stayed silent may be the one whose definition conflicted, and
+            # merely busy: what a round that heard it confirmed stands, as the record of
+            # the timeout argument does, until a round hears from every IDE again.
+            output_schema_dropped |= _output_schema_conflicts
+        # Replaced as a whole: a complete round decides afresh, a silent round adds to it.
+        _output_schema_conflicts = set(output_schema_dropped)
+        if output_schema_dropped:
+            # Off the kept definitions before they go to the file, so that the file
+            # holds what the client is told. Copies: the definitions stay as read.
+            seen = {
+                name: tool.model_copy(update={"output_schema": None})
+                if name in output_schema_dropped
+                else tool
+                for name, tool in seen.items()
+            }
         collected = frozenset(seen)
         # Another router process may hold the file's lock: wait for it away from the
         # event loop. What an IDE that stayed silent may have held is kept from the file.
         seen = await asyncio.to_thread(_store_tools_cache, seen, complete=not silent)
-        for name in seen.keys() - collected:
-            _remember_tool_timeout_semantics(name, seen[name].input_schema)
         if silent and len(seen) > len(collected):
             log.info(
                 "%d port(s) with an IDE gave no list; kept %d tool(s) from the file "
@@ -150,8 +242,20 @@ async def handle_list_tools() -> list[types.Tool]:
                 silent,
                 len(seen) - len(collected),
             )
+        # What was kept from the file counts as much as what an IDE gave, for the
+        # router's read timeout too. With an IDE unheard from, a tool it reported
+        # unclear stays so: this round's definitions do not overrule it.
+        for name in seen.keys() - collected:
+            _fold(name, seen[name].input_schema)
+        transport._adopt_timeout_snapshot(classified, unclear=unclear, keep_conflicts=silent > 0)
     else:
         seen = _load_tools_cache()
+        if seen:
+            # No IDE answered: the file is all there is to go by, and it keeps one
+            # definition per tool, so a conflict another IDE reported is kept.
+            for name, tool in seen.items():
+                _fold(name, tool.input_schema)
+            transport._adopt_timeout_snapshot(classified, unclear=unclear, keep_conflicts=True)
     if not seen:
         if not settings.auto_open:
             raise RuntimeError(
@@ -164,12 +268,23 @@ async def handle_list_tools() -> list[types.Tool]:
         log.info("No IDE answered and no tool list is kept; offering %s alone", _OPEN_PROJECT_TOOL.name)
         seen = {_OPEN_PROJECT_TOOL.name: _OPEN_PROJECT_TOOL}
         offering_stand_in = True
-    # denyTools is applied here, at the exit, so that it covers every source of the list.
-    tools = [tool for tool in seen.values() if tool.name not in settings.deny_tools]
+    # denyTools and confirmed outputSchema conflicts are applied here, at the exit,
+    # so that they cover every source of the list (including entries loaded from a
+    # shared tools.json updated by another router process).
+    tools = [
+        tool.model_copy(update={"output_schema": None})
+        if tool.name in _output_schema_conflicts and tool.output_schema is not None
+        else tool
+        for tool in seen.values()
+        if tool.name not in settings.deny_tools
+    ]
     if len(tools) != len(seen):
         log.info("Left out %d tool(s) named by denyTools", len(seen) - len(tools))
     log.info("Returning %d tools (union of all responding IDEs)", len(tools))
     _listed_tools = frozenset(tool.name for tool in tools)
+    # What each of them said of its output, for the change check alongside the names:
+    # a schema left out or restored is a changed list too, see _announce_tools_if_changed.
+    _listed_output_schemas = {tool.name: _output_schema_key(tool.output_schema) for tool in tools}
     # By what was offered, not by the name alone: an IDE may have a tool of that name,
     # and then the name is the IDE's, as at any other time (see _OPEN_PROJECT_TOOL).
     _stand_in_listed = offering_stand_in and _OPEN_PROJECT_TOOL.name in _listed_tools
@@ -193,35 +308,38 @@ def _denied_tool_result(name: str) -> types.CallToolResult:
 def _to_call_tool_result(result: dict[str, Any]) -> types.CallToolResult:
     """Convert an IDE ``tools/call`` result into the result returned to the client.
 
-    ``isError`` and ``structuredContent`` are passed through unchanged, so an IDE-side
-    failure (unknown tool, rejected ``projectPath``) reaches the client as a failure
-    instead of "success + error text".
+    The result is read by the SDK's own ``CallToolResult``, so every content block the
+    protocol defines goes through as it came, ``text``, ``image``, ``audio``,
+    ``resource`` and ``resource_link`` alike, as does ``_meta``. ``isError`` and
+    ``structuredContent`` are passed through as the IDE gave them: ``isError`` only
+    when it is literally true, ``structuredContent`` only when it is an object, so an
+    IDE-side failure (unknown tool, rejected ``projectPath``) reaches the client as a
+    failure instead of "success + error text".
+
+    A result without content, or with a block the SDK cannot read, is wrapped whole as
+    a JSON text block instead: nothing the IDE said is dropped for not being understood.
     """
-    items: list[types.TextContent | types.ImageContent | types.EmbeddedResource] = []
-    for item in result.get("content", []):
-        t = item.get("type")
-        if t == "text":
-            items.append(types.TextContent(type="text", text=item["text"]))
-        elif t == "image":
-            items.append(
-                types.ImageContent(
-                    type="image",
-                    data=item["data"],
-                    mimeType=item.get("mimeType", "image/png"),
-                )
-            )
-        elif t == "resource":
-            items.append(
-                types.EmbeddedResource(type="resource", resource=item["resource"])
-            )
-    if not items:
-        # Fallback: wrap entire result as JSON text
-        items.append(types.TextContent(type="text", text=json.dumps(result)))
     structured = result.get("structuredContent")
+    fields: dict[str, Any] = {
+        **result,
+        "isError": result.get("isError") is True,
+        "structuredContent": structured if isinstance(structured, dict) else None,
+    }
+    content = result.get("content")
+    if isinstance(content, list) and content:
+        try:
+            return types.CallToolResult.model_validate(fields)
+        except Exception as exc:  # pydantic's ValidationError; pydantic is mcp's dependency
+            log.debug(
+                "A content block of a tool result does not read as one; "
+                "passing the result on as JSON text: %s",
+                exc,
+            )
+    # Fallback: wrap entire result as JSON text
     return types.CallToolResult(
-        content=items,
-        structuredContent=structured if isinstance(structured, dict) else None,
-        isError=result.get("isError") is True,
+        content=[types.TextContent(type="text", text=json.dumps(result))],
+        structuredContent=fields["structuredContent"],
+        isError=fields["isError"],
     )
 
 
@@ -285,49 +403,57 @@ async def handle_call_tool(
     session: ServerSession | None = None,
 ) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
-    if name in settings.deny_tools:
-        # Refused before any routing, so that a denied tool neither reaches an IDE nor
-        # makes the router probe for one. The router's own probes bypass this function.
-        log.warning("Refusing to call %s: it is named in denyTools", name)
-        return _denied_tool_result(name)
-    if name == _OPEN_PROJECT_TOOL.name and _stand_in_listed:
-        # The tool the router offered because no IDE could be asked. It goes by the
-        # list last given out, not by the name alone, which an IDE's tool may carry.
-        return await _open_project_tool(arguments or {}, session=session)
+    # Routing included, and failure too: how long a call took is what tells a slow IDE
+    # from a slow route to it.
+    started = time.perf_counter()
+    try:
+        if name in settings.deny_tools:
+            # Refused before any routing, so that a denied tool neither reaches an IDE
+            # nor makes the router probe for one. The router's own probes bypass this
+            # function.
+            log.warning("Refusing to call %s: it is named in denyTools", name)
+            return _denied_tool_result(name)
+        if name == _OPEN_PROJECT_TOOL.name and _stand_in_listed:
+            # The tool the router offered because no IDE could be asked. It goes by the
+            # list last given out, not by the name alone, which an IDE's tool may carry.
+            return await _open_project_tool(arguments or {}, session=session)
 
-    args = dict(arguments or {})
+        args = dict(arguments or {})
 
-    # Resolve projectPath: arg → setting → CWD; always re-inject normalised absolute path
-    project_path: str = args.get("projectPath") or settings.default_project or os.getcwd()
-    resolved = str(Path(project_path).resolve())
-    args["projectPath"] = resolved
-    read_timeout = _resolve_tool_read_timeout(name, args)
+        # Resolve projectPath: arg → setting → CWD; always re-inject normalised absolute
+        # path
+        project_path: str = args.get("projectPath") or settings.default_project or os.getcwd()
+        resolved = str(Path(project_path).resolve())
+        args["projectPath"] = resolved
+        read_timeout = _resolve_tool_read_timeout(name, args)
 
-    url, opened_in = await autoopen._resolve_route(resolved)
-    open_id = autoopen._last_open_id.get(url) if opened_in is not None else None
-    log.info("tool=%s → %s (project: %s)", name, url, resolved)
-    result = await _post(
-        url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
-    )
-    call_result = _to_call_tool_result(result)
-    if opened_in is not None:
-        # Its own block, appended: the IDE's blocks go through untouched, and their
-        # text is often JSON that must stay exactly what the IDE sent.
-        call_result.content.append(
-            types.TextContent(
-                type="text",
-                text=(
-                    f"The router just had {opened_in} open this project, which may "
-                    "still be indexing: results can be incomplete, and retrying a "
-                    "little later can help."
-                ),
-            )
+        url, opened_in = await autoopen._resolve_route(resolved)
+        open_id = autoopen._last_open_id.get(url) if opened_in is not None else None
+        log.info("tool=%s → %s (project: %s)", name, url, resolved)
+        result = await _post(
+            url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
         )
-        # In the background, so that the result is not held up for it. The session
-        # is taken here and handed over: the task must not depend on inheriting the
-        # session of the call that started it.
-        _announce_in_background(session, url, open_id=open_id)
-    return call_result
+        call_result = _to_call_tool_result(result)
+        if opened_in is not None:
+            # Its own block, appended: the IDE's blocks go through untouched, and their
+            # text is often JSON that must stay exactly what the IDE sent.
+            call_result.content.append(
+                types.TextContent(
+                    type="text",
+                    text=(
+                        f"The router just had {opened_in} open this project, which may "
+                        "still be indexing: results can be incomplete, and retrying a "
+                        "little later can help."
+                    ),
+                )
+            )
+            # In the background, so that the result is not held up for it. The session
+            # is taken here and handed over: the task must not depend on inheriting the
+            # session of the call that started it.
+            _announce_in_background(session, url, open_id=open_id)
+        return call_result
+    finally:
+        log.debug("tool=%s: elapsed_ms=%.2f", name, (time.perf_counter() - started) * 1000)
 
 
 async def _on_list_tools(
@@ -448,6 +574,9 @@ async def _announce_tools_if_changed(session: ServerSession | None) -> bool:
 
     An IDE that has just been started can bring tools of its own, which the client
     only hears of through this notification. Whether a client acts on it is its call.
+    What the IDEs say of a tool's output counts as well as its name: a list with the
+    same names but an ``outputSchema`` left out or restored is not the list the client
+    got, and it validates results by that schema.
 
     ``session`` is the client's session, as the caller had it during its request. The
     list is taken afresh either way, so that the router knows what it offers now;
@@ -455,9 +584,9 @@ async def _announce_tools_if_changed(session: ServerSession | None) -> bool:
     the client was told.
     """
     try:
-        before = _listed_tools
+        before = _listed_tools, _listed_output_schemas
         await handle_list_tools()
-        if _listed_tools != before:
+        if (_listed_tools, _listed_output_schemas) != before:
             if session is None:
                 return False
             await session.send_tool_list_changed()
@@ -466,6 +595,5 @@ async def _announce_tools_if_changed(session: ServerSession | None) -> bool:
     except Exception as exc:
         log.debug("Could not announce a tool list change: %s", exc)
     return False
-
 
 

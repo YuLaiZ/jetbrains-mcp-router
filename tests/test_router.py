@@ -89,10 +89,11 @@ def reset():
     cache._route_cache.clear()
     transport._session_ids.clear()
     transport._protocol_versions.clear()
-    transport._millisecond_timeout_tools.clear()
-    transport._ambiguous_timeout_tools.clear()
+    transport._timeout_is_ms.clear()
     transport._req_id = 0
     server._listed_tools = frozenset()
+    server._listed_output_schemas = {}
+    server._output_schema_conflicts.clear()
     server._stand_in_listed = False
     autoopen._opening.clear()
     autoopen._inflight_routes.clear()
@@ -1221,9 +1222,9 @@ async def test_t6_no_infinite_retry():
         print(f"  {P} second RemoteProtocolError -> ConnectionError (no infinite loop)\n")
 
 
-# ── T7: dead port (ConnectError) is skipped in _project_paths_at ─────────────
+# ── T7: dead port (ConnectError) is skipped when a project is asked for ────────
 async def test_t7_dead_port():
-    print("T7: dead port -> _project_paths_at returns []")
+    print("T7: dead port -> _project_matches_at says NOT_MATCHED")
     reset()
     url = "http://127.0.0.1:9991/stream"
     # The handshake gets a ConnectError: the port is not added to _session_ids, and
@@ -1234,23 +1235,23 @@ async def test_t7_dead_port():
     mock, box = make_mock(seq)
     transport._http = mock
 
-    paths = await discover._project_paths_at(url)
-    assert paths == [], f"expected [], got {paths}"
+    state = await discover._project_matches_at(url, _fake_path("project_a"))
+    assert state is probe.ProbeResult.NOT_MATCHED, state
     assert box[0] == 1, f"a refused handshake must not be followed by a request, got {box[0]}"
     assert url not in transport._session_ids, "dead port should NOT be in _session_ids (allows re-init later)"
-    print(f"  {P} ConnectError -> empty list, no exception raised")
+    print(f"  {P} ConnectError -> NOT_MATCHED, no exception raised")
     print(f"  {P} the handshake alone was sent")
     print(f"  {P} dead port NOT added to _session_ids (re-init allowed on next call)\n")
 
 
 # ── T11: previously-dead port starts up -> re-init succeeds on next call ──────
 async def test_t11_late_start_ide():
-    print("T11: IDE starts after router -> re-init on next _project_paths_at call")
+    print("T11: IDE starts after router -> re-init on next _project_matches_at call")
     reset()
     url = "http://127.0.0.1:9980/stream"
     project = _fake_path("project_a")
 
-    # First call: _initialize fails (IDE not yet running), actual request also fails
+    # First call: _initialize fails (IDE not yet running), so nothing more is sent
     call_count = [0]
     ide_result = {"structuredContent": {"projects": [{"path": project}]}}
 
@@ -1275,24 +1276,23 @@ async def test_t11_late_start_ide():
     mock.post.side_effect = smart_post
     transport._http = mock
 
-    # First call: IDE dead -> returns []
-    paths1 = await discover._project_paths_at(url)
-    assert paths1 == [], f"expected [], got {paths1}"
+    # First call: IDE dead -> the project is not matched, and nothing is raised
+    state = await discover._project_matches_at(url, project)
+    assert state is probe.ProbeResult.NOT_MATCHED, state
     assert url not in transport._session_ids, "should not be in _session_ids after failed init"
-    print(f"  {P} first call (IDE dead): returned []")
+    print(f"  {P} first call (IDE dead): NOT_MATCHED")
 
-    # Second call: IDE now alive -> init succeeds, returns project
-    paths2 = await discover._project_paths_at(url)
-    norm = cache._norm(project)
-    assert norm in paths2, f"{norm} not in {paths2}"
+    # Second call: IDE now alive -> init succeeds, the project is matched
+    state = await discover._project_matches_at(url, project)
+    assert state is probe.ProbeResult.MATCHED, state
     assert transport._session_ids.get(url) == "late-s"
-    print(f"  {P} second call (IDE alive): re-init succeeded, project found")
+    print(f"  {P} second call (IDE alive): re-init succeeded, project matched")
     print(f"  {P} session ID 'late-s' correctly stored\n")
 
 
-# ── T8: _project_paths_at parses structuredContent.projects ──────────────────
+# ── T8: structuredContent.projects is read from an isError answer ──────────────
 async def test_t8_structured_content():
-    print("T8: _project_paths_at parses structuredContent.projects (isError=true case)")
+    print("T8: structuredContent.projects is read from an isError answer")
     reset()
     url = "http://127.0.0.1:9990/stream"
     ide_result = {
@@ -1303,19 +1303,28 @@ async def test_t8_structured_content():
             {"path": _fake_path("project_b")},
         ]},
     }
-    seq = [*init_seq(), make_json_resp(ide_result)]
+    paths = discover._project_paths_from_result(ide_result)
+    assert paths is not None and cache._norm(_fake_path("project_a")) in paths, paths
+    assert cache._norm(_fake_path("project_b")) in paths, paths
+    print(f"  {P} extracted {len(paths)} paths, both present")
+
+    # And that list is what a probe goes by: the IDE failed, but it lists project_a,
+    # so whether it has it open stays open; project_c is not in the list.
+    seq = [*init_seq(), make_json_resp(ide_result), make_json_resp(ide_result)]
     mock, _ = make_mock(seq)
     transport._http = mock
 
-    paths = await discover._project_paths_at(url)
-    assert cache._norm(_fake_path("project_a")) in paths
-    assert cache._norm(_fake_path("project_b")) in paths
-    print(f"  {P} extracted {len(paths)} paths, both present\n")
+    state = await discover._project_matches_at(url, _fake_path("project_a"))
+    assert state is probe.ProbeResult.INDETERMINATE, state
+    state = await discover._project_matches_at(url, _fake_path("project_c"))
+    assert state is probe.ProbeResult.NOT_MATCHED, state
+    print(f"  {P} the IDE lists project_a and failed all the same: INDETERMINATE")
+    print(f"  {P} project_c is not in its list: NOT_MATCHED\n")
 
 
-# ── T19: _project_paths_at parses embedded Currently open projects JSON ──────
+# ── T19: an embedded Currently open projects list is read from an isError answer ──
 async def test_t19_embedded_open_projects_text():
-    print("T19: _project_paths_at parses embedded Currently open projects JSON")
+    print("T19: an embedded Currently open projects list is read from an isError answer")
     reset()
     url = "http://127.0.0.1:9979/stream"
     project_a = _fake_path("project_a")
@@ -1335,14 +1344,20 @@ async def test_t19_embedded_open_projects_text():
             }
         ],
     }
-    seq = [*init_seq(), make_json_resp(ide_result)]
+    paths = discover._project_paths_from_result(ide_result)
+    assert paths is not None and cache._norm(project_a) in paths, paths
+    assert cache._norm(project_b) in paths, paths
+    print(f"  {P} extracted {len(paths)} embedded paths, both present")
+
+    seq = [*init_seq(), make_json_resp(ide_result), make_json_resp(ide_result)]
     mock, _ = make_mock(seq)
     transport._http = mock
 
-    paths = await discover._project_paths_at(url)
-    assert cache._norm(project_a) in paths
-    assert cache._norm(project_b) in paths
-    print(f"  {P} extracted {len(paths)} embedded paths, both present\n")
+    state = await discover._project_matches_at(url, project_a)
+    assert state is probe.ProbeResult.INDETERMINATE, state
+    state = await discover._project_matches_at(url, _fake_path("project_c"))
+    assert state is probe.ProbeResult.NOT_MATCHED, state
+    print(f"  {P} the embedded list is what the probe goes by, the same way\n")
 
 
 # ── T9: _route cache-hit validation success (no re-discovery) ─────────────────
@@ -2067,8 +2082,7 @@ async def test_t15_tool_list_records_timeout_semantics():
 
     try:
         tools = await listed({"name": "execute_run_configuration", "inputSchema": tool_schema})
-        assert "execute_run_configuration" in transport._millisecond_timeout_tools
-        assert "execute_run_configuration" not in transport._ambiguous_timeout_tools
+        assert transport._timeout_is_ms.get("execute_run_configuration") is True, transport._timeout_is_ms
         assert tools[0].input_schema == tool_schema
         assert list(tools[0].input_schema["properties"]) == ["timeout"]
         print(f"  {P} records millisecond timeout and leaves IDE schema unchanged")
@@ -2156,7 +2170,7 @@ async def test_t16_tool_timeout_drives_router_timeout():
     reset()
     url = "http://127.0.0.1:9968/stream"
     transport._session_ids[url] = "s1"
-    transport._millisecond_timeout_tools.add("execute_run_configuration")
+    transport._timeout_is_ms["execute_run_configuration"] = True
     old_route = autoopen._resolve_route
     calls = []
 
@@ -2192,7 +2206,7 @@ async def test_t17_ambiguous_timeout_uses_default():
     reset()
     url = "http://127.0.0.1:9967/stream"
     transport._session_ids[url] = "s1"
-    transport._ambiguous_timeout_tools.add("future_tool")
+    transport._timeout_is_ms["future_tool"] = False
     old_route = autoopen._resolve_route
     calls = []
 
@@ -2226,7 +2240,7 @@ async def test_t18_zero_tool_timeout():
     reset()
     url = "http://127.0.0.1:9966/stream"
     transport._session_ids[url] = "s1"
-    transport._millisecond_timeout_tools.add("execute_run_configuration")
+    transport._timeout_is_ms["execute_run_configuration"] = True
     old_route = autoopen._resolve_route
     calls = []
 
@@ -2335,7 +2349,8 @@ async def test_t22_embedded_resource_block():
 async def test_t23_unknown_block_falls_back_to_json():
     print("T23: unrecognised content blocks keep the raw-JSON fallback")
     reset()
-    ide_result = {"content": [{"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]}
+    # A block of a type the SDK does not know (audio is one it knows, see T93).
+    ide_result = {"content": [{"type": "hologram", "data": "AAAA", "mimeType": "model/x-hologram"}]}
     result = await routed_call(ide_result)
     assert len(result.content) == 1 and result.content[0].type == "text"
     assert json.loads(result.content[0].text) == ide_result
@@ -5604,3 +5619,796 @@ def test_t92_path_settings_expand_the_home_directory():
             assert settings.log_file == str(home / "from-env.log")
             assert settings.jetbrains_config_dir == str(home / "from-env-jb")
             print(f"  {P} the same from the environment\n")
+
+
+# ── T93: every content block the protocol defines goes through as it came ─────
+async def test_t93_every_content_block_is_passed_on():
+    print("T93: every content block the protocol defines goes through as it came")
+    reset()
+    structured = {"answer": 42}
+    result = await routed_call({
+        "content": [
+            {"type": "text", "text": "see attached"},
+            {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"},
+            {"type": "resource_link", "name": "report", "uri": "file:///path/to/report.txt"},
+        ],
+        "structuredContent": structured,
+        "isError": True,
+        "_meta": {"origin": "ide"},
+    })
+    assert isinstance(result, types.CallToolResult), type(result)
+    assert [block.type for block in result.content] == ["text", "audio", "resource_link"]
+    audio = result.content[1]
+    assert isinstance(audio, types.AudioContent) and audio.data == "AAAA", audio
+    assert audio.mime_type == "audio/wav", audio
+    link = result.content[2]
+    assert isinstance(link, types.ResourceLink), link
+    assert str(link.uri) == "file:///path/to/report.txt" and link.name == "report", link
+    assert result.structured_content == structured
+    assert result.is_error is True
+    assert result.meta == {"origin": "ide"}, result.meta
+    print(f"  {P} text, audio and resource_link blocks kept as typed content, in order")
+    print(f"  {P} structuredContent, isError and _meta came through as the IDE gave them")
+
+    # structuredContent is kept as an object only, and isError is set by true alone:
+    # left to the SDK alone, a list would go through and a string would become true.
+    result = await routed_call({"content": [{"type": "text", "text": "t"}], "structuredContent": [1], "isError": "yes"})
+    assert result.structured_content is None and result.is_error is False, (result.structured_content, result.is_error)
+    result = await routed_call({"content": [{"type": "text", "text": "t"}], "isError": True})
+    assert result.is_error is True
+    print(f"  {P} structuredContent kept only as an object; isError only when literally true")
+
+    # No content at all, or none the SDK can read: the result goes on whole as JSON
+    # text, with the two fields as above, so that nothing the IDE said is lost.
+    for ide_result in (
+        {"isError": True, "structuredContent": {"projects": []}},
+        {"content": []},
+        {"content": [{"type": "hologram", "data": "x"}]},
+        {"content": [{"type": "image", "data": "AA"}]},  # no mimeType: the SDK cannot read it
+    ):
+        result = await routed_call(ide_result)
+        assert len(result.content) == 1 and result.content[0].type == "text", ide_result
+        assert json.loads(result.content[0].text) == ide_result, ide_result
+        assert result.is_error is (ide_result.get("isError") is True), ide_result
+        structured = ide_result.get("structuredContent")
+        assert result.structured_content == (structured if isinstance(structured, dict) else None), ide_result
+    print(f"  {P} no content, or a block the SDK cannot read: the result as JSON text\n")
+
+
+# Two IDEs on these ports, each asked for its list; what each gives is in ``lists``.
+_TWO_PORTS = (9961, 9962)
+_CLEAR_MS = {
+    "type": "object",
+    "properties": {"timeout": {"type": "integer", "description": "Timeout in milliseconds"}},
+}
+_UNCLEAR_MS = {
+    "type": "object",
+    "properties": {"timeout": {"type": "integer", "description": "Retry timeout count"}},
+}
+_NO_TIMEOUT = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
+
+
+def _port_of(url):
+    return int(url.rsplit(":", 1)[1].split("/")[0])
+
+
+def logged(mocked, text):
+    """The calls made to a mocked log method whose message holds ``text``."""
+    return [call for call in mocked.call_args_list if text in call.args[0]]
+
+
+def no_ide_answers():
+    """No port can be connected to: no IDE is running, as far as the router can tell."""
+    async def refused(target_url, **kw):
+        raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
+
+    mock = AsyncMock()
+    mock.post.side_effect = refused
+    transport._http = mock
+
+
+@contextmanager
+def two_ides(lists):
+    """Two IDEs, on ``_TWO_PORTS``, that give what ``lists`` says for their port.
+
+    A port whose entry is the string ``silent`` accepts the connection and then says
+    nothing in time. Yields a function that lists the tools, both IDEs taken as known.
+    """
+    old_start, old_count = settings.port_start, settings.port_count
+    settings.port_start, settings.port_count = _TWO_PORTS[0], len(_TWO_PORTS)
+    for port in _TWO_PORTS:
+        transport._session_ids[f"http://127.0.0.1:{port}/stream"] = "s1"
+
+    async def answer(target_url, **kw):
+        if lists[_port_of(target_url)] == "silent":
+            raise httpx.ReadTimeout("frozen", request=httpx.Request("POST", target_url))
+        return make_json_resp({"tools": lists[_port_of(target_url)]}, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = answer
+    transport._http = mock
+    try:
+        yield server.handle_list_tools
+    finally:
+        settings.port_start, settings.port_count = old_start, old_count
+        reset()
+
+
+def _timed(name, schema):
+    return {"name": name, "inputSchema": schema}
+
+
+# ── T94: a complete refresh rebuilds the record of timeout semantics ───────────
+async def test_t94_complete_refresh_rebuilds_timeout_record():
+    print("T94: a complete refresh rebuilds the record of timeout semantics")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with two_ides(lists) as listing:
+                # Every IDE answers, and one of them gives the unit as unclear: the
+                # tool is unclear for the router, whichever port that one is on.
+                for first in (_CLEAR_MS, _UNCLEAR_MS):
+                    transport._timeout_is_ms.clear()  # as a router that has just started
+                    lists.update({9961: [_timed("run", first)], 9962: [_timed("run", _UNCLEAR_MS if first is _CLEAR_MS else _CLEAR_MS)]})
+                    with patch.object(transport.log, "warning") as warned:
+                        await listing()
+                    assert transport._timeout_is_ms == {"run": False}, transport._timeout_is_ms
+                    assert len(logged(warned, "unclear semantics")) == 1, warned.call_args_list
+                print(f"  {P} one unclear definition makes the tool unclear, whatever the port order; warned once")
+
+                # A complete round with every definition clear restores the tool.
+                lists.update({9961: [_timed("run", _CLEAR_MS)], 9962: [_timed("run", _CLEAR_MS)]})
+                with patch.object(transport.log, "warning") as warned:
+                    await listing()
+                assert transport._timeout_is_ms == {"run": True}, transport._timeout_is_ms
+                assert logged(warned, "unclear semantics") == []
+                read_timeout = transport._resolve_tool_read_timeout("run", {"timeout": 1000})
+                assert read_timeout == 6.0, read_timeout  # the second, plus the grace
+                print(f"  {P} a complete round with the unit clear in every definition restores it")
+
+                # Clear before and unclear now: that is news, and said once more.
+                lists.update({9961: [_timed("run", _CLEAR_MS)], 9962: [_timed("run", _UNCLEAR_MS)]})
+                with patch.object(transport.log, "warning") as warned:
+                    await listing()
+                assert transport._timeout_is_ms == {"run": False}
+                assert len(logged(warned, "unclear semantics")) == 1, warned.call_args_list
+                print(f"  {P} clear before and unclear now: warned once more")
+
+                # A tool without the argument any more, or one not offered any more,
+                # is no longer classified: the record is rebuilt, never added to.
+                lists.update({9961: [_timed("run", _NO_TIMEOUT)], 9962: []})
+                await listing()
+                assert transport._timeout_is_ms == {}, transport._timeout_is_ms
+                print(f"  {P} a tool that lost the argument, or that is gone, is dropped from the record\n")
+
+
+# ── T95: an IDE that is not heard from keeps its word on a tool's timeout ──────
+async def test_t95_silent_ide_keeps_its_unclear_verdict():
+    print("T95: an IDE that is not heard from keeps its word on a tool's timeout")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with two_ides(lists) as listing:
+                # Both answer: the second's unit is unclear, and that is the verdict.
+                lists.update({9961: [_timed("run", _CLEAR_MS)], 9962: [_timed("run", _UNCLEAR_MS)]})
+                await listing()
+                assert transport._timeout_is_ms == {"run": False}
+
+                # The second is there but says nothing in time. The first's clear
+                # definition does not overrule it, whether the tool comes from that IDE
+                # or, with the first not offering it, from the file.
+                for first_gives in ([_timed("run", _CLEAR_MS)], [_timed("other", _CLEAR_MS)]):
+                    lists.update({9961: first_gives, 9962: "silent"})
+                    with patch.object(transport.log, "warning") as warned:
+                        tools = await listing()
+                    assert "run" in [tool.name for tool in tools], [tool.name for tool in tools]
+                    assert transport._timeout_is_ms["run"] is False, transport._timeout_is_ms
+                    assert logged(warned, "unclear semantics") == [], warned.call_args_list
+                    read_timeout = transport._resolve_tool_read_timeout("run", {"timeout": 1000})
+                    assert read_timeout is transport._TIMEOUT_UNSET, read_timeout
+                print(f"  {P} the unclear verdict stays, from the IDE or from the file; no timeout derived")
+
+                # Heard from again, and clear: the round is complete and settles it.
+                # (other went with the IDEs that no longer offer it.)
+                lists.update({9961: [_timed("run", _CLEAR_MS)], 9962: [_timed("run", _CLEAR_MS)]})
+                await listing()
+                assert transport._timeout_is_ms == {"run": True}, transport._timeout_is_ms
+                print(f"  {P} heard from again, the complete round settles it")
+
+                # A malformed tools/list result (missing "tools" key) must also be treated
+                # as silent so it neither clears an existing conflict nor drops cached tools.
+                lists.update({
+                    9961: [_timed("run", _CLEAR_MS)],
+                    9962: [_timed("run", _UNCLEAR_MS), {"name": "only_on_second", "inputSchema": {"type": "object"}}],
+                })
+                await listing()
+                assert transport._timeout_is_ms == {"run": False}
+
+                async def missing_tools_answer(target_url, **kw):
+                    if _port_of(target_url) == 9962:
+                        return make_json_resp({}, url=target_url)
+                    return make_json_resp({"tools": [_timed("run", _CLEAR_MS)]}, url=target_url)
+
+                transport._http.post.side_effect = missing_tools_answer
+                with warnings_logged() as loud:
+                    tools = await listing()
+                assert "only_on_second" in [tool.name for tool in tools], [tool.name for tool in tools]
+                assert transport._timeout_is_ms["run"] is False, transport._timeout_is_ms
+                assert any("no tools list" in msg for _, msg in loud), loud
+                print(f"  {P} malformed tools/list result keeps conflict snapshot and cached tools\n")
+
+
+# ── T96: with no IDE answering, the file restores the record as far as it can ─
+async def test_t96_offline_list_restores_timeout_record():
+    print("T96: with no IDE answering, the file restores the record as far as it can")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with two_ides(lists) as listing:
+                lists.update({9961: [_timed("run", _CLEAR_MS)], 9962: [_timed("run", _UNCLEAR_MS)]})
+                await listing()
+                assert transport._timeout_is_ms == {"run": False}
+                no_ide_answers()  # while the record of the conflict above still stands
+                assert [tool.name for tool in await server.handle_list_tools()] == ["run"]
+                assert transport._timeout_is_ms == {"run": False}, transport._timeout_is_ms
+                print(f"  {P} a conflict recorded before is not washed clean by the file's one definition")
+                reset()  # a router that has just started has only the file to go by
+                assert [tool.name for tool in await server.handle_list_tools()] == ["run"]
+                assert transport._timeout_is_ms == {"run": True}, transport._timeout_is_ms
+                read_timeout = transport._resolve_tool_read_timeout("run", {"timeout": 1000})
+                assert read_timeout == 6.0, read_timeout
+                print(f"  {P} with nothing recorded before, the file's definition is what there is\n")
+
+
+# ── T97: the stand-in alone is no tool list, and leaves the record as it is ────
+async def test_t97_stand_in_leaves_timeout_record_alone():
+    print("T97: the stand-in alone is no tool list, and leaves the record as it is")
+    with tempfile.TemporaryDirectory() as tmp:
+        opening = cache_config(tmp, autoOpen=True, openCommands={"GoLand": OPEN_COMMAND})
+        with settings_from(opening, **NO_ENV):
+            no_ide_answers()  # no IDE, and no file: nothing but the stand-in to offer
+            reset()
+            transport._timeout_is_ms["run"] = False
+            before = transport._timeout_is_ms
+            assert [tool.name for tool in await server.handle_list_tools()] == ["open_project"]
+            assert transport._timeout_is_ms is before, (transport._timeout_is_ms, before)
+            assert before == {"run": False}
+            print(f"  {P} open_project offered alone: the record is the very same, untouched\n")
+
+
+# ── T98: a listing that fails leaves the record of timeout semantics as it was ──
+async def test_t98_failed_listing_keeps_timeout_record():
+    print("T98: a listing that fails leaves the record of timeout semantics as it was")
+    with tempfile.TemporaryDirectory() as tmp:
+        with settings_from(cache_config(tmp), **NO_ENV):  # Auto-Open off
+            no_ide_answers()  # no IDE, and no file: the listing fails
+            reset()
+            transport._timeout_is_ms["run"] = False
+            before = transport._timeout_is_ms
+            with pytest.raises(RuntimeError):
+                await server.handle_list_tools()
+            assert transport._timeout_is_ms is before
+            # Failing before an IDE is even asked: the same.
+            with patch.object(ports, "_candidate_urls", side_effect=OSError("no candidates")):
+                with pytest.raises(OSError):
+                    await server.handle_list_tools()
+            assert transport._timeout_is_ms is before
+            print(f"  {P} a listing that raises, before or after asking the IDEs: the record stays\n")
+
+
+# ── T99: one tool given with two inputSchemas is logged, the first kept ─────────
+async def test_t99_tool_given_with_two_schemas_is_logged():
+    print("T99: one tool given with two inputSchemas is logged, the first kept")
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+    wider = {"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}}
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with two_ides(lists) as listing:
+                lists.update({9961: [_timed("search", schema)], 9962: [_timed("search", wider)]})
+                with patch.object(server.log, "debug") as debugged:
+                    tools = await listing()
+                assert [tool.name for tool in tools] == ["search"]
+                assert tools[0].input_schema == schema, tools[0].input_schema
+                (told,) = logged(debugged, "inputSchema differs")
+                assert told.args[1:] == ("search", "http://127.0.0.1:9961/stream", "http://127.0.0.1:9962/stream"), told
+                print(f"  {P} said at DEBUG: the tool, the endpoint kept and the one ignored")
+                # The same definition from both: nothing to tell.
+                lists.update({9961: [_timed("search", schema)], 9962: [_timed("search", dict(schema))]})
+                with patch.object(server.log, "debug") as debugged:
+                    await listing()
+                assert logged(debugged, "inputSchema differs") == []
+                print(f"  {P} the same schema from both: nothing to tell\n")
+
+
+def _timings(mocked, prefix):
+    """The arguments of the calls to ``mocked`` whose message starts with ``prefix``.
+
+    Each is (format, subject, elapsed_ms), as the router logs a duration.
+    """
+    return [
+        call.args
+        for call in mocked.call_args_list
+        if call.args[0].startswith(prefix) and "elapsed_ms=" in call.args[0]
+    ]
+
+
+# ── T100: routing and tool calls say at DEBUG how long they took ──────────────
+async def test_t100_routing_and_calls_say_how_long_they_took():
+    print("T100: routing and tool calls say at DEBUG how long they took")
+    with tempfile.TemporaryDirectory() as tmp:
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with stub_ide(IDE_TOOLS):
+                project = _fake_path("project_a")
+                with patch.object(autoopen.log, "debug") as debugged:
+                    url, _ = await autoopen._resolve_route(project)
+                assert url == "http://127.0.0.1:9963/stream"
+                (routing,) = _timings(debugged, "Routing ")
+                assert routing[:2] == ("Routing %s: elapsed_ms=%.2f", project) and routing[2] >= 0.0, routing
+                print(f"  {P} routing logs elapsed_ms at DEBUG")
+
+                with patch.object(server.log, "debug") as debugged:
+                    await server.handle_call_tool("get_repositories", {"projectPath": project})
+                (call,) = _timings(debugged, "tool=")
+                assert call[:2] == ("tool=%s: elapsed_ms=%.2f", "get_repositories") and call[2] >= 0.0, call
+                print(f"  {P} a tool call logs elapsed_ms at DEBUG")
+
+                # A call that fails is timed all the same.
+                async def no_route(_project_path):
+                    raise RuntimeError("no IDE has it")
+
+                with patch.object(autoopen, "_resolve_route", no_route):
+                    with patch.object(server.log, "debug") as debugged:
+                        with pytest.raises(RuntimeError):
+                            await server.handle_call_tool("get_repositories", {"projectPath": project})
+                (failed,) = _timings(debugged, "tool=")
+                assert failed[0] == "tool=%s: elapsed_ms=%.2f", failed
+                print(f"  {P} a call that fails is timed too\n")
+
+
+# ── outputSchema of a tool that several IDEs offer ───────────────────────────
+# What two IDEs may each say of one tool's output. A client's SDK validates the
+# structuredContent of a CallToolResult against the outputSchema it was given, while
+# the call goes to whichever IDE has the project open. The list a client gets may
+# therefore carry an outputSchema only where every IDE offering the tool says the same.
+_OUT_A = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+_OUT_B = {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+_THREE_PORTS = (9961, 9962, 9963)
+
+
+def _tooled(name, output=None, **fields):
+    """A tool definition as an IDE gives it; with ``output`` it declares that outputSchema."""
+    tool = {"name": name, "inputSchema": {"type": "object"}, **fields}
+    if output is not None:
+        tool["outputSchema"] = output
+    return tool
+
+
+def _schema_key(schema):
+    """``schema`` the way the router records it: canonical JSON, None for no schema."""
+    return None if schema is None else json.dumps(schema, sort_keys=True)
+
+
+@contextmanager
+def port_range(start, count):
+    """Probe the ``count`` ports from ``start`` and no others, for the duration of the block."""
+    old_start, old_count = settings.port_start, settings.port_count
+    settings.port_start, settings.port_count = start, count
+    try:
+        yield
+    finally:
+        settings.port_start, settings.port_count = old_start, old_count
+
+
+@contextmanager
+def ides_on(ports_, lists):
+    """IDEs on ``ports_`` that answer ``tools/list`` with what ``lists`` says for their port.
+
+    Every IDE is taken as known, so no handshake is asked of it. A port whose entry is
+    the string ``silent`` is there but says nothing in time. Yields the router's
+    handle_list_tools; enter it inside ``settings_from``, after the settings are loaded.
+    """
+    with port_range(ports_[0], ports_[-1] - ports_[0] + 1):
+        reset()
+        for port in ports_:
+            transport._session_ids[f"http://127.0.0.1:{port}/stream"] = "s1"
+
+        async def answer(target_url, **kw):
+            given = lists.get(_port_of(target_url), [])
+            if given == "silent":
+                raise httpx.ReadTimeout("frozen", request=httpx.Request("POST", target_url))
+            return make_json_resp({"tools": given}, url=target_url)
+
+        mock = AsyncMock()
+        mock.post.side_effect = answer
+        transport._http = mock
+        try:
+            yield server.handle_list_tools
+        finally:
+            reset()
+
+
+# ── T101: a tool one IDE offers keeps the outputSchema that IDE gave ─────────
+async def test_t101_one_ide_output_schema_is_kept():
+    print("T101: a tool's outputSchema is kept when one IDE offers the tool")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {9961: [_tooled("lookup", _OUT_A)]}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on((9961,), lists) as listing:
+                (tool,) = await listing()
+                assert tool.name == "lookup"
+                assert tool.output_schema == _OUT_A, tool.output_schema
+                assert server._listed_output_schemas == {"lookup": _schema_key(_OUT_A)}
+                print(f"  {P} the one definition is offered with its outputSchema as it came\n")
+
+
+# ── T102: the same outputSchema from every IDE offering the tool is kept ─────
+async def test_t102_same_output_schema_from_both_ides_is_kept():
+    print("T102: a tool's outputSchema is kept when every IDE offering it says the same")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                for first_description in ("from the lower port", "from the higher port"):
+                    lists.clear()
+                    lists.update({
+                        9961: [_tooled("lookup", _OUT_A, description=first_description)],
+                        9962: [_tooled("lookup", dict(_OUT_A), description="the other port")],
+                    })
+                    (tool,) = await listing()
+                    assert tool.output_schema == _OUT_A, tool.output_schema
+                    assert tool.description == first_description, tool.description
+                    assert server._listed_output_schemas == {"lookup": _schema_key(_OUT_A)}
+                print(f"  {P} kept, and the first definition keeps its other fields, whichever port holds it\n")
+
+
+# ── T103: an IDE offering the tool without an outputSchema has it left out ──
+async def test_t103_output_schema_missing_from_one_ide_is_left_out():
+    print("T103: a tool's outputSchema is left out when an IDE offering it gives none")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                for with_schema_on in _TWO_PORTS:
+                    without = _TWO_PORTS[1] if with_schema_on == _TWO_PORTS[0] else _TWO_PORTS[0]
+                    lists.clear()
+                    lists.update({
+                        with_schema_on: [_tooled("lookup", _OUT_A)],
+                        without: [_tooled("lookup")],
+                    })
+                    (tool,) = await listing()
+                    assert tool.output_schema is None, tool.output_schema
+                    assert "outputSchema" not in tool.model_dump(by_alias=True, exclude_none=True)
+                    assert server._listed_output_schemas == {"lookup": None}
+                print(f"  {P} left out, whichever port's definition carries the schema\n")
+
+
+# ── T104: outputSchemas that differ between IDEs have it left out ───────────
+async def test_t104_differing_output_schemas_are_left_out():
+    print("T104: a tool's outputSchema is left out when the IDEs offering it disagree")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                for first in (_OUT_A, _OUT_B):
+                    lists.clear()
+                    lists.update({
+                        9961: [_tooled("lookup", first)],
+                        9962: [_tooled("lookup", _OUT_B if first is _OUT_A else _OUT_A)],
+                    })
+                    (tool,) = await listing()
+                    assert tool.output_schema is None, tool.output_schema
+                    assert server._listed_output_schemas == {"lookup": None}
+                print(f"  {P} left out, whichever of the two schemas comes first\n")
+
+
+# ── T105: once left out, a later IDE's matching outputSchema does not bring it back ──
+async def test_t105_output_schema_left_out_stays_out():
+    print("T105: once left out, a later IDE's matching outputSchema does not bring it back")
+    with tempfile.TemporaryDirectory() as tmp:
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_THREE_PORTS, lists) as listing:
+                for second, third in ((_OUT_B, _OUT_A), (_OUT_B, _OUT_B), (_OUT_A, _OUT_B)):
+                    lists.clear()
+                    lists.update({
+                        9961: [_tooled("lookup", _OUT_A)],
+                        9962: [_tooled("lookup", second)],
+                        9963: [_tooled("lookup", third)],
+                    })
+                    (tool,) = await listing()
+                    assert tool.output_schema is None, (second, third)
+                    assert server._listed_output_schemas == {"lookup": None}
+                print(f"  {P} X → Y → X stays left out, as do X → Y → Y and X → X → Y\n")
+
+
+# ── T106: an IDE that does not offer the tool has no say on its outputSchema ──
+async def test_t106_ide_without_the_tool_leaves_its_output_schema_alone():
+    print("T106: an IDE that does not offer the tool has no say on its outputSchema")
+    lists = {
+        9961: [_tooled("lookup", _OUT_A), _tooled("shared", _OUT_A)],
+        9962: [_tooled("shared"), _tooled("elsewhere")],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                tools = {tool.name: tool for tool in await listing()}
+                assert set(tools) == {"lookup", "shared", "elsewhere"}
+                assert tools["lookup"].output_schema == _OUT_A, "only one IDE offers it"
+                assert tools["shared"].output_schema is None, "the other IDE offers it without one"
+                print(f"  {P} the tool the second IDE does not offer keeps its outputSchema\n")
+
+
+# ── T107: with the outputSchema left out, the rest of the first definition stays ──
+async def test_t107_output_schema_conflict_keeps_the_first_definitions_rest():
+    print("T107: with the outputSchema left out, the rest of the first definition stays")
+    first = _tooled(
+        "lookup",
+        _OUT_A,
+        title="Lookup (lower port)",
+        description="Defined by the lower port",
+        inputSchema={"type": "object", "properties": {"a": {"type": "string"}}},
+        annotations={"title": "The lower port's lookup", "readOnlyHint": True},
+        _meta={"from": "lower"},
+    )
+    second = _tooled(
+        "lookup",
+        _OUT_B,
+        title="Lookup (higher port)",
+        description="Defined by the higher port",
+        inputSchema={"type": "object", "properties": {"b": {"type": "integer"}}},
+        annotations={"title": "The higher port's lookup", "readOnlyHint": False},
+        _meta={"from": "higher"},
+    )
+    lists = {9961: [first], 9962: [second]}
+    with tempfile.TemporaryDirectory() as tmp:
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                (tool,) = await listing()
+                assert tool.output_schema is None, tool.output_schema
+                assert tool.title == "Lookup (lower port)" and tool.description == "Defined by the lower port"
+                assert tool.input_schema == first["inputSchema"], "neither joined nor replaced"
+                assert tool.annotations.title == "The lower port's lookup"
+                assert tool.annotations.read_only_hint is True
+                assert tool.model_dump(by_alias=True)["_meta"] == {"from": "lower"}
+                # The IDEs' answers are read, not written to.
+                assert first["outputSchema"] == _OUT_A and second["outputSchema"] == _OUT_B
+                print(f"  {P} title, description, inputSchema, annotations and _meta: the first definition's, as they came\n")
+
+
+# ── T108: an outputSchema left out does not come back from the file ─────────
+async def test_t108_output_schema_left_out_stays_out_of_the_file():
+    print("T108: an outputSchema left out is neither written to tools.json nor read back from it")
+    with tempfile.TemporaryDirectory() as tmp:
+        tools_file = Path(tmp) / "tools.json"  # what cache_config() names
+        lists = {9961: [_tooled("lookup", _OUT_A), _tooled("kept", _OUT_A)], 9962: [_tooled("lookup")]}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                tools = {tool.name: tool for tool in await listing()}
+                assert tools["lookup"].output_schema is None
+                assert tools["kept"].output_schema == _OUT_A
+                written = {t["name"]: t for t in json.loads(tools_file.read_text(encoding="utf-8"))["tools"]}
+                assert "outputSchema" not in written["lookup"], written["lookup"]
+                assert written["kept"]["outputSchema"] == _OUT_A
+                print(f"  {P} the client's list and the file agree: left out is left out, kept is kept")
+            # With no IDE answering, the file is all there is: it gives back the same list.
+            no_ide_answers()
+            reset()
+            tools = {tool.name: tool for tool in await server.handle_list_tools()}
+            assert tools["lookup"].output_schema is None, tools["lookup"].output_schema
+            assert tools["kept"].output_schema == _OUT_A
+            assert server._listed_output_schemas == {"lookup": None, "kept": _schema_key(_OUT_A)}
+            print(f"  {P} read back from the file alone, the left-out outputSchema does not reappear\n")
+
+
+# ── T109: a call routed past an outputSchema conflict succeeds over the real protocol ──
+async def test_t109_output_schema_conflict_does_not_break_a_routed_call():
+    print("T109: over a real ClientSession, a call to a tool with a conflicted outputSchema succeeds")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        # What the IDE with the project open gives: text only, then a structured
+        # content of its own that the other IDE's schema would not accept.
+        for tool_b, reply_b in (
+            (_tooled("lookup"), {"content": [{"type": "text", "text": "plain text"}]}),
+            (
+                _tooled("lookup", _OUT_B),
+                {"content": [{"type": "text", "text": '{"b": 1}'}], "structuredContent": {"b": 1}},
+            ),
+        ):
+            reset()
+            lower = StartableIde(9961, _fake_path("other"), tools=[_tooled("lookup", _OUT_A)], opens=False)
+            upper = StartableIde(9962, svc, tools=[tool_b], reply=reply_b)
+            serving(lower, upper)
+            lower.running = upper.running = True
+            with settings_from(cache_config(tmp), **NO_ENV), port_range(9961, 2):
+                async with create_client_server_memory_streams() as (client_streams, server_streams):
+                    client_read, client_write = client_streams
+                    server_read, server_write = server_streams
+                    run_task = asyncio.ensure_future(
+                        server.server.run(
+                            server_read,
+                            server_write,
+                            cli._initialization_options(),
+                            raise_exceptions=True,
+                        )
+                    )
+                    try:
+                        async with ClientSession(client_read, client_write) as session:
+                            await asyncio.wait_for(session.initialize(), 10)
+                            tools = await asyncio.wait_for(session.list_tools(), 10)
+                            (tool,) = tools.tools
+                            assert tool.name == "lookup" and tool.output_schema is None, tool
+                            # Were the lower IDE's schema kept, the SDK would hold the upper
+                            # IDE's answer to it: "has an output schema but did not return
+                            # structured content", or content that does not conform.
+                            result = await asyncio.wait_for(
+                                session.call_tool("lookup", {"projectPath": str(svc)}), 30
+                            )
+                            assert result.is_error is False, result
+                            forwarded = [
+                                (url, rpc["params"]["name"])
+                                for ide in (lower, upper)
+                                for url, rpc in ide.requests
+                                if rpc["method"] == "tools/call" and rpc["params"]["name"] == "lookup"
+                            ]
+                            assert forwarded == [("http://127.0.0.1:9962/stream", "lookup")], forwarded
+                    finally:
+                        # The client is gone, so the server loop has nothing left to read.
+                        await asyncio.wait_for(run_task, 10)
+            print(f"  {P} routed past the conflict to the IDE with the project: the call succeeds")
+    print()
+
+
+# ── T110: a fresh round with every definition agreeing restores the outputSchema ──
+async def test_t110_fresh_round_with_agreeing_definitions_restores_output_schema():
+    print("T110: a fresh round in which every IDE gives the same outputSchema offers it again")
+    with tempfile.TemporaryDirectory() as tmp:
+        tools_file = Path(tmp) / "tools.json"
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                lists.update({9961: [_tooled("lookup", _OUT_A)], 9962: [_tooled("lookup")]})
+                (tool,) = await listing()
+                assert tool.output_schema is None
+                lists.update({9961: [_tooled("lookup", _OUT_A)], 9962: [_tooled("lookup", dict(_OUT_A))]})
+                (tool,) = await listing()
+                assert tool.output_schema == _OUT_A, tool.output_schema
+                assert server._listed_output_schemas == {"lookup": _schema_key(_OUT_A)}
+                written = {t["name"]: t for t in json.loads(tools_file.read_text(encoding="utf-8"))["tools"]}
+                assert written["lookup"]["outputSchema"] == _OUT_A
+                print(f"  {P} every IDE now says the same: offered again, and written to the file")
+                lists.update({9961: [_tooled("lookup", _OUT_A)], 9962: [_tooled("lookup", _OUT_B)]})
+                (tool,) = await listing()
+                assert tool.output_schema is None, "and left out again when they differ once more"
+                print(f"  {P} and left out again when they differ once more\n")
+
+
+# ── T111: a changed outputSchema alone is announced, the names being the same ──
+async def test_t111_changed_output_schema_alone_is_announced():
+    print("T111: a tool list whose names are as they were but whose outputSchema changed is announced")
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = service_project(tmp)
+        root = Path(tmp) / "config"
+        recent_config(root, "GoLand2026.3", [(svc, 10)])
+        ide_config(root, "WebStorm2026.3", enableMcpServer="true")
+        # The IDE that is running names an outputSchema; the one the router starts for
+        # the project offers the same tool without one, which leaves it out of the list.
+        webstorm = StartableIde(64542, _fake_path("other"), tools=[_tooled("lookup", _OUT_A)], opens=False)
+        goland = StartableIde(64422, svc, tools=[_tooled("lookup")])
+        session = _Session()
+        with open_settings(root, tmp), patch.object(autoopen, "_launch_ide", goland.start):
+            reset()
+            serving(webstorm, goland)
+            webstorm.running = True
+            (tool,) = await server.handle_list_tools()
+            assert tool.output_schema == _OUT_A, "only the running IDE is asked"
+            assert server._listed_tools == {"lookup"}
+            print(f"  {P} at first the running IDE's definition, outputSchema and all, is what the client has")
+
+            result = await server.handle_call_tool("lookup", {"projectPath": str(svc)}, session=session)
+            assert result.is_error is False, result
+            assert goland.launches == [("GoLand", svc)], goland.launches
+            assert session.told == [], "the notice goes out in the background, not before the result"
+            await finish_background()
+            assert server._listed_tools == {"lookup"}, "the names are as they were"
+            assert server._listed_output_schemas == {"lookup": None}, server._listed_output_schemas
+            assert session.told == ["tools/list_changed"], session.told
+            print(f"  {P} the started IDE leaves the outputSchema out: the client is told all the same")
+
+            # Told again when a fresh round restores it, the names still the same.
+            goland.tools = [_tooled("lookup", _OUT_A)]
+            await server._announce_tools_if_changed(session)
+            assert server._listed_output_schemas == {"lookup": _schema_key(_OUT_A)}
+            assert session.told == ["tools/list_changed"] * 2, session.told
+            print(f"  {P} and told again when a fresh round restores it, the names still the same")
+            # Nothing changes after that: nothing is told either.
+            await server._announce_tools_if_changed(session)
+            assert session.told == ["tools/list_changed"] * 2, session.told
+            print(f"  {P} a list that is as it was, names and outputSchema alike, is not announced again\n")
+
+
+# ── T112: an IDE that stays silent does not undo a confirmed outputSchema conflict ──
+async def test_t112_silent_ide_keeps_the_output_schema_conflict():
+    print("T112: an IDE that stays silent does not undo a confirmed outputSchema conflict")
+    with tempfile.TemporaryDirectory() as tmp:
+        tools_file = Path(tmp) / "tools.json"  # what cache_config() names
+
+        def written(name):
+            """The outputSchema the file holds for ``name``; None where it holds none."""
+            entries = {t["name"]: t for t in json.loads(tools_file.read_text(encoding="utf-8"))["tools"]}
+            return entries[name].get("outputSchema")
+
+        lists = {}
+        with settings_from(cache_config(tmp), **NO_ENV):
+            with ides_on(_TWO_PORTS, lists) as listing:
+                # A complete round: one IDE names an outputSchema, the other gives none.
+                lists.update({9961: [_tooled("lookup", _OUT_A)], 9962: [_tooled("lookup")]})
+                (tool,) = await listing()
+                assert tool.output_schema is None and written("lookup") is None
+                assert server._output_schema_conflicts == {"lookup"}
+                print(f"  {P} a complete round confirms the conflict: left out of the list and of the file")
+
+                # The IDE without the schema is there but silent. It may be the one whose
+                # definition conflicted, so what was confirmed stands: nothing is restored.
+                lists[9962] = "silent"
+                (tool,) = await listing()
+                assert tool.output_schema is None, "restored over an IDE that stayed silent"
+                assert written("lookup") is None
+                assert server._output_schema_conflicts == {"lookup"}
+                print(f"  {P} the IDE without the schema falls silent: still left out, list and file alike")
+
+                # Neither answers, or the listing fails: the record is not touched either.
+                lists[9961] = "silent"
+                (tool,) = await listing()
+                assert tool.output_schema is None
+                assert server._output_schema_conflicts == {"lookup"}
+                with patch.object(ports, "_candidate_urls", side_effect=OSError("no candidates")):
+                    with pytest.raises(OSError):
+                        await listing()
+                assert server._output_schema_conflicts == {"lookup"}
+                print(f"  {P} no IDE answering, or a failed listing: the record of the conflict stays")
+
+                # Another router process writes lookup with _OUT_A back into the shared
+                # cache. Offline cache fallback must still omit the conflicted schema.
+                cache._store_tools_cache(
+                    {
+                        "lookup": types.Tool(
+                            name="lookup",
+                            description="",
+                            inputSchema={"type": "object"},
+                            outputSchema=_OUT_A,
+                        )
+                    },
+                    complete=True,
+                )
+                lists.update({9961: "silent", 9962: "silent"})
+                (tool,) = await listing()
+                assert tool.name == "lookup" and tool.output_schema is None
+                assert server._output_schema_conflicts == {"lookup"}
+                print(f"  {P} shared cache rewritten with schema, all IDEs silent: conflict still omitted")
+
+                # Partial refresh where the responding IDE omits lookup and the other is
+                # silent pulls lookup from the rewritten shared cache; still omitted.
+                cache._store_tools_cache(
+                    {
+                        "lookup": types.Tool(
+                            name="lookup",
+                            description="",
+                            inputSchema={"type": "object"},
+                            outputSchema=_OUT_A,
+                        )
+                    },
+                    complete=True,
+                )
+                lists.update({9961: [_tooled("other")], 9962: "silent"})
+                returned = {t.name: t for t in await listing()}
+                assert returned["lookup"].output_schema is None
+                assert server._output_schema_conflicts == {"lookup"}
+                print(f"  {P} shared cache rewritten with schema, partial refresh pulls it: still omitted")
+
+                # Every IDE answers again, and they agree: the schema is back, the record is clear.
+                lists.update({9961: [_tooled("lookup", _OUT_A)], 9962: [_tooled("lookup", dict(_OUT_A))]})
+                (tool,) = await listing()
+                assert tool.output_schema == _OUT_A and written("lookup") == _OUT_A
+                assert server._output_schema_conflicts == set()
+                print(f"  {P} a complete round with every IDE agreeing restores it, list and file alike\n")

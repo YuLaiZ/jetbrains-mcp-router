@@ -30,8 +30,13 @@ _http: httpx.AsyncClient  # initialised in _run()
 _req_id = 0
 _session_ids: dict[str, str] = {}  # IDE URL → Mcp-Session-Id (empty string = none)
 _protocol_versions: dict[str, str] = {}  # IDE URL → the protocol version it settled on
-_millisecond_timeout_tools: set[str] = set()
-_ambiguous_timeout_tools: set[str] = set()
+# Tool name → whether its ``timeout`` argument is in milliseconds. True says it is;
+# False says the unit is unclear, by at least one IDE that offers the tool, and the
+# router leaves its HTTP read timeout alone for it. A tool without the argument is not
+# in it. The whole record is replaced each time a tool list is settled (see
+# _adopt_timeout_snapshot()), never added to bit by bit, so that a tool the IDEs no
+# longer offer does not stay classified as it once was.
+_timeout_is_ms: dict[str, bool] = {}
 
 
 def _clear_session(url: str) -> None:
@@ -125,36 +130,77 @@ def _has_millisecond_timeout(schema: dict[str, Any]) -> bool | None:
     return has_numeric_type and mentions_milliseconds
 
 
-def _remember_tool_timeout_semantics(name: str, schema: dict[str, Any]) -> None:
+
+def _fold_tool_timeout(snapshot: dict[str, bool], name: str, schema: dict[str, Any]) -> bool:
+    """Fold one definition of tool ``name`` into ``snapshot``; say whether it is newly unclear.
+
+    ``snapshot`` is the record being built for one tool list, see
+    :func:`_adopt_timeout_snapshot`. A definition whose timeout argument is in
+    milliseconds makes the entry True, unless one already made it False: a tool that
+    several IDEs offer counts as unclear as soon as one of them says so, whatever
+    order their lists arrive in. A definition without the argument leaves the entry
+    as it is. Returns whether this definition made the entry False and it was not False
+    before, which is when the caller has it warned about.
+    """
     has_millisecond_timeout = _has_millisecond_timeout(schema)
     if has_millisecond_timeout is None:
-        return
+        return False
     if has_millisecond_timeout:
-        if name not in _ambiguous_timeout_tools:
-            _millisecond_timeout_tools.add(name)
-        return
-    _millisecond_timeout_tools.discard(name)
-    if name not in _ambiguous_timeout_tools:
-        log.warning(
-            "Tool %s has a timeout argument with unclear semantics; "
-            "router will not derive HTTP read timeout from it. schema=%s",
-            name,
-            json.dumps(schema.get("properties", {}).get("timeout"), ensure_ascii=False),
-        )
-    _ambiguous_timeout_tools.add(name)
+        snapshot.setdefault(name, True)
+        return False
+    newly_unclear = snapshot.get(name) is not False
+    snapshot[name] = False
+    return newly_unclear
+
+
+def _adopt_timeout_snapshot(
+    snapshot: dict[str, bool],
+    *,
+    unclear: dict[str, Any] | None = None,
+    keep_conflicts: bool = False,
+) -> None:
+    """Make ``snapshot`` the router's record of which tools take a timeout in milliseconds.
+
+    The record is replaced in one step: a tool not in ``snapshot`` is no longer
+    classified, and should the caller fail to get this far, nothing changes.
+
+    ``keep_conflicts`` is for a list taken without every IDE that is there. The tools
+    that were False stay False whatever the definitions of this round say, since the
+    IDE that reported the unclear unit may merely be busy and is not heard from this
+    time (see server.handle_list_tools). Only tools in ``snapshot`` are kept that way:
+    one that is no longer offered at all goes with its classification.
+
+    ``unclear`` names, by the timeout argument's schema, the tools this round found
+    unclear. Each one that is False in ``snapshot`` and was not False before is warned
+    about once: the router will not derive its HTTP read timeout from the argument.
+    """
+    global _timeout_is_ms
+    if keep_conflicts:
+        for name, is_ms in _timeout_is_ms.items():
+            if is_ms is False and name in snapshot:
+                snapshot[name] = False
+    for name, schema in (unclear or {}).items():
+        if snapshot.get(name) is False and _timeout_is_ms.get(name) is not False:
+            log.warning(
+                "Tool %s has a timeout argument with unclear semantics; "
+                "router will not derive HTTP read timeout from it. schema=%s",
+                name,
+                json.dumps(schema, ensure_ascii=False),
+            )
+    _timeout_is_ms = snapshot
 
 
 def _resolve_tool_read_timeout(name: str, args: dict[str, Any]) -> float | None | object:
     if type(args.get("timeout")) not in (int, float):
         return _TIMEOUT_UNSET
-    if name in _ambiguous_timeout_tools:
+    if _timeout_is_ms.get(name) is False:
         log.warning(
             "Tool %s timeout argument is not known to be milliseconds; "
             "using default router HTTP read timeout",
             name,
         )
         return _TIMEOUT_UNSET
-    if name not in _millisecond_timeout_tools:
+    if name not in _timeout_is_ms:
         log.warning(
             "Tool %s provided timeout before its schema was classified; "
             "using default router HTTP read timeout",
@@ -457,6 +503,5 @@ async def _post(
         raise IdeHTTPError(url, method, resp.status_code) from exc
 
     return _rpc_result(resp, url)
-
 
 
