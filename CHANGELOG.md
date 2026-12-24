@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### 简体中文
 
 - **非幂等工具不再自动重试**：连接被 IDE 掐断或会话失效（HTTP 404）时，只有 `tools/list` 和 `get_repositories` 这类只读请求会重新握手后重放一次；其他工具直接报错，并提示结果可能未知、确认后再重试。
@@ -100,7 +102,8 @@ First independently maintained release, based on [sandynz/jetbrains-mcp-servers-
 - Route cache written by merging under a file lock, so several client processes do not clobber one another.
 - Auto-open: starts the IDE for a project none has open and waits for it (`autoOpen`), with an offline tool-list cache (`tools.json`) and the `open_project` stand-in tool.
 
-[Unreleased]: https://github.com/YuLaiZ/jetbrains-mcp-router/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/YuLaiZ/jetbrains-mcp-router/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/YuLaiZ/jetbrains-mcp-router/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/YuLaiZ/jetbrains-mcp-router/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/YuLaiZ/jetbrains-mcp-router/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/YuLaiZ/jetbrains-mcp-router/releases/tag/v0.4.0

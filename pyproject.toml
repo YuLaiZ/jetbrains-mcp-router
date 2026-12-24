@@ -1,6 +1,6 @@
 [project]
 name = "jetbrains-mcp-router"
-version = "0.5.1"
+version = "0.6.0"
 description = "一条配置，收编所有 JetBrains IDE。按项目路径自动路由，还能按需唤起最近打开过的项目。 | One MCP entry for all your JetBrains IDEs. Route calls by project path and optionally reopen recent projects."
 readme = "README.md"
 authors = [{ name = "YuLaiZ", email = "8369157+YuLaiZ@users.noreply.github.com" }]
