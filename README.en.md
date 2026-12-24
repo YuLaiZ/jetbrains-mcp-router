@@ -37,7 +37,9 @@ Add one stdio server to your coding agent's MCP configuration. No clone, no manu
 }
 ```
 
-Pass the project's absolute path as `projectPath` when calling a tool. Without it the router goes by its own working directory, which need not be the project you meant. The first run lets `uv` fetch and cache dependencies, later starts are quick; on a slow network, run the same `uvx` command once in a terminal to warm the cache and press `Ctrl+C` once it sits waiting on stdin.
+The configuration above reuses the cached version for faster startup. **Want the router to check for and use the latest version from PyPI on every launch?** Set `args` to `["jetbrains-mcp-router@latest"]`. This also works in the Codex example below. The network check may slow down startup.
+
+Pass the project's absolute path as `projectPath` when calling a tool. Without it the router goes by its own working directory, which need not be the project you meant. On a slow network, run the same `uvx` command once in a terminal to warm the cache and press `Ctrl+C` once it sits waiting on stdin.
 
 <details>
 <summary>Codex (<code>~/.codex/config.toml</code>)</summary>
@@ -123,6 +125,7 @@ Environment variables take precedence over `~/.jetbrains-mcp-router/config.json`
 
 ## Troubleshooting
 
+- **How do I upgrade to the latest version?** If your client runs `uvx jetbrains-mcp-router`, restarting it may reuse a cached version. Run `uvx jetbrains-mcp-router@latest` once in a terminal to refresh the cache. When installation finishes and the router waits for input, press `Ctrl+C` to exit, then restart your AI client. Keep the original launch command.
 - **Cannot reach an IDE / no ports found**: make sure **Enable MCP Server** is ticked in the IDE, then check `~/.jetbrains-mcp-router/router.log`. For more detail, set `JBMCP_DEBUG=1` to emit DEBUG logs to stderr.
 - **"IDE busy" error**: usually the IDE is indexing or responding slowly. The router keeps its cached route instead of dropping it; retry in a moment, or increase `probeBudget` / `probeTimeout`.
 - **`autoOpen` times out**: check whether the IDE is stopped at a "Trust Project" dialog or has its MCP server switched off in the newest version. Also confirm the client's per-call timeout exceeds `openTimeout + openSettleSeconds + readTimeout`.

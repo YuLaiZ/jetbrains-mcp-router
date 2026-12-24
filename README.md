@@ -37,7 +37,9 @@
 }
 ```
 
-调用工具时带上项目的绝对路径 `projectPath`；省略时路由器按自己的工作目录选路，不保证是目标项目。首次运行 `uv` 会拉取依赖并缓存，之后启动很快；网络较慢时可以先在终端跑一次对应的 `uvx` 命令预热，等它停在等待 stdin 的状态后按 `Ctrl+C` 退出。
+上面的配置会优先复用缓存，启动更快。**想在每次启动路由器时自动检查并使用 PyPI 最新版？** 把 `args` 改成 `["jetbrains-mcp-router@latest"]` 即可，下面的 Codex 配置也适用。联网检查可能会增加启动时间。
+
+调用工具时带上项目的绝对路径 `projectPath`；省略时路由器按自己的工作目录选路，不保证是目标项目。网络较慢时可以先在终端跑一次对应的 `uvx` 命令预热缓存，等它停在等待 stdin 的状态后按 `Ctrl+C` 退出。
 
 <details>
 <summary>Codex 配置（<code>~/.codex/config.toml</code>）</summary>
@@ -123,6 +125,7 @@ tool_timeout_sec = 600
 
 ## 常见问题与排查
 
+- **如何升级到最新版？** 如果客户端用 `uvx jetbrains-mcp-router` 启动路由器，重启时可能仍会用到缓存的旧版本。在终端运行一次 `uvx jetbrains-mcp-router@latest` 刷新缓存。等安装完成、路由器开始等待输入后，按 `Ctrl+C` 退出，再重启 AI 客户端。原有启动命令无需修改。
 - **连不上 IDE / 扫不到端口**：先确认 IDE 里已勾选 **Enable MCP Server**，再看 `~/.jetbrains-mcp-router/router.log`；需要更细的过程信息时，设 `JBMCP_DEBUG=1` 让 stderr 输出 DEBUG 日志。
 - **返回「IDE 繁忙」**：通常是 IDE 正在建索引或响应偏慢。此时路由器会保留原有缓存，不会误删路由；稍后重试，或按需调大 `probeBudget` / `probeTimeout`。
 - **`autoOpen` 超时**：检查 IDE 是否停在「信任项目」弹窗，或最新版本配置里关闭了 MCP Server；同时确认客户端的单次工具调用超时大于 `openTimeout + openSettleSeconds + readTimeout`。
