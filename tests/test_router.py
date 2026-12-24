@@ -4224,7 +4224,9 @@ async def test_t77_tool_call_is_not_repeated():
         )
         sent = calls_of("execute_tool")
         assert len(sent) == 1, (label, f"the call was sent {len(sent)} times")
-        assert sent[0]["params"]["arguments"] == {**args, "projectPath": norm}, (label, sent)
+        # Only the cache key is case-folded on Windows.
+        resolved = str(Path(project).resolve())
+        assert sent[0]["params"]["arguments"] == {**args, "projectPath": resolved}, (label, sent)
         assert box[0] == 2, (label, f"expected the route's check and the one call, got {box[0]}")
         # What was settled with the IDE is gone, and the router knows it is.
         assert url not in transport._session_ids, (label, "the stale session was kept")
@@ -5588,16 +5590,19 @@ def test_t92_path_settings_expand_the_home_directory():
             assert problems == [], problems
             assert settings.cache_path == home / "cache" / "routes.json"
             assert settings.tools_cache_path == home / "cache" / "tools.json"
-            assert settings.default_project == str(home / "projects" / "svc")
-            assert settings.log_file == str(home / "logs" / "router.log")
-            assert settings.jetbrains_config_dir == str(home / "jetbrains-config")
-            assert settings.ide_for_project == {str(home / "projects" / "svc"): "GoLand", plain: "PyCharm"}
+            assert Path(settings.default_project) == home / "projects" / "svc"
+            assert Path(settings.log_file) == home / "logs" / "router.log"
+            assert Path(settings.jetbrains_config_dir) == home / "jetbrains-config"
+            assert settings.ide_for_project == {f"{home}/projects/svc": "GoLand", plain: "PyCharm"}
+            # Expanding ~ preserves the separators in the rest of each argument.
+            goland = f"{home}/bin/goland"
+            goland_config = f"{home}/goland.json"
             assert settings.open_commands == {
-                "GoLand": (str(home / "bin" / "goland"), "{project}", "--config", str(home / "goland.json")),
+                "GoLand": (goland, "{project}", "--config", goland_config),
                 "PyCharm": ("/usr/bin/pycharm.sh", str(home)),
             }
             assert autoopen._launch_command("GoLand", Path(plain)) == [
-                str(home / "bin" / "goland"), plain, "--config", str(home / "goland.json")
+                goland, plain, "--config", goland_config
             ]
             print(f"  {P} cachePath, toolsCachePath, defaultProject, logFile, jetbrainsConfigDir,")
             print(f"  {P}   ideForProject's keys and openCommands' arguments; {{project}} and plain paths as they were")
@@ -5615,9 +5620,9 @@ def test_t92_path_settings_expand_the_home_directory():
             "JBMCP_JETBRAINS_CONFIG_DIR": "~/from-env-jb",
         }
         with settings_from(config, **env):
-            assert settings.default_project == str(home / "from-env")
-            assert settings.log_file == str(home / "from-env.log")
-            assert settings.jetbrains_config_dir == str(home / "from-env-jb")
+            assert Path(settings.default_project) == home / "from-env"
+            assert Path(settings.log_file) == home / "from-env.log"
+            assert Path(settings.jetbrains_config_dir) == home / "from-env-jb"
             print(f"  {P} the same from the environment\n")
 
 
